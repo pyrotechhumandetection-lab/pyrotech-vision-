@@ -228,6 +228,25 @@ SHARED_PERSON_INFERENCE = _env("AIV_SHARED_PERSON_INFERENCE", "1").strip() not i
 # --- camera / stream ---
 CONNECT_TIMEOUT_SEC = float(_env("AIV_CONNECT_TIMEOUT", "10"))
 
+# Built-in cameras (by request, 2026-12-14): cameras that are part of the software, not of one box's data folder.
+# At every backend start CameraRegistry makes sure each one exists in data/cameras.json with exactly this address and
+# login: a missing camera is added (and twhelmet starts on it at boot, see services/autostart.py), a lost or changed
+# password is restored, and an existing camera for the same host is adopted instead of opening a second connection
+# to the camera. The login is moved out of the URL into data/credentials.json like any camera added in the UI; the UI
+# can rename it, draw its line and configure modules, but cannot delete it or change its address/password - change
+# this list instead. AIV_BUILTIN_CAMERAS=0 turns the seeding off (nothing is removed).
+BUILTIN_CAMERAS_ENABLED = str(_env("AIV_BUILTIN_CAMERAS", "1")).strip().lower() not in ("0", "false", "no", "off")
+BUILTIN_CAMERAS = [
+    {
+        "id": "CAM-184",
+        "name": "Road camera 192.168.192.184",
+        "type": "rtsp",
+        "sourceUrl": "rtsp://192.168.192.184:554/user=admin_password=tlJwpbo6_channel=1_stream=0.sdp?real_stream",
+        "location": "Main Gate",
+        "description": "Built-in camera (backend/config.py BUILTIN_CAMERAS) - always present, connected at boot",
+    },
+]
+
 # Frames from the camera to the detection loop (per camera):
 #   queue  - every decoded frame is queued (FIFO) and analysed in order. The queue holds at most
 #            AIV_FRAME_QUEUE_SECONDS of video and AIV_FRAME_QUEUE_MAX_MB of memory; when it is full the

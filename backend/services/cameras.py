@@ -16,13 +16,26 @@ import sys
 import threading
 
 from backend import config
-from backend.services.util import JsonFile, now_iso, redact
+from backend.services.util import JsonFile, camera_host, now_iso, redact
 
 log = logging.getLogger("aivision.cameras")
 
 SUPPORTED_TYPES = {"rtsp", "webcam", "file"}   # what the existing OpenCV reader can open
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,32}$")
 STATUS_FIELDS = ("status", "lastConnectedAt", "lastError")
+
+# Shape of a camera the UI's Add Camera form creates (js/demo-data.js newCamera); used for cameras the backend adds
+# itself (config.BUILTIN_CAMERAS). Module settings are merged over detection/modules.py DEFAULTS when read.
+BUILTIN_DEFAULTS = {
+    "type": "rtsp", "username": "", "location": "", "brand": "", "model": "", "description": "",
+    "streamProfile": "main", "customStream": "", "aiStream": "same", "aiCustomStream": "", "snapshotSource": "main",
+    "timeoutSec": 10, "reconnect": "auto", "reconnectIntervalSec": 15, "enabled": True, "requiresAuth": True,
+    "zones": [], "zonesEnabled": True,
+    "detection": {"confidence": 0.5, "sensitivity": "medium", "modules": {"twhelmet": {"enabled": True}}},
+    "recording": {"snapshotOnDetection": True, "snapshotClasses": ["helmet_missing", "ppe_incomplete", "fire", "smoke", "intrusion"],
+                  "continuous": False, "preEventSec": 5, "postEventSec": 10, "retentionDays": 30, "maxStorageGb": 50},
+}
+BUILTIN_FIXED = "its address and login are fixed in backend/config.py (BUILTIN_CAMERAS) - change them there and restart the backend"
 
 
 # ------------------------------------------------------------------ DPAPI
@@ -165,6 +178,78 @@ class CameraRegistry:
             self.cams.save()
         if sys.platform != "win32":
             log.warning("Windows DPAPI unavailable on this OS - camera passwords are stored with owner-only file permissions only")
+        self.builtin_ids = set()
+        self._seed_builtin()
+
+    # -- built-in cameras (config.BUILTIN_CAMERAS): part of the software, present on every box
+    def _seed_builtin(self):
+        if not config.BUILTIN_CAMERAS_ENABLED:
+            log.info("built-in cameras not seeded (AIV_BUILTIN_CAMERAS=0)")
+            return
+        for spec in config.BUILTIN_CAMERAS:
+            try:
+                self._apply_builtin(spec)
+            except Exception as e:  # noqa: BLE001 - a bad entry must never keep the backend from starting
+                log.error("built-in camera %s not applied: %s", spec.get("id"), redact(e))
+
+    def _apply_builtin(self, spec):
+        """Make sure the camera of this definition exists with exactly its address and login.
+
+        Matched by id, else by host (a camera the user already added for the same device is adopted rather than
+        connected a second time). Everything else - name, line, modules, zones, enabled - is left to the UI."""
+        scheme, url_user, url_pw, hp, path = split_rtsp(spec["sourceUrl"])
+        path, path_user, path_pw = take_path_credentials(path)
+        username = (spec.get("username") or url_user or path_user or "").strip()
+        password = url_pw or path_pw or spec.get("password") or ""
+        stored_url = f"{scheme}://{hp}{path}"               # the form save() stores: placeholders, no secret
+        host = host_port(hp)[0]
+        with self.lock:
+            cam = self._find(spec["id"]) or next((c for c in self.cams.data["cameras"]
+                                                  if c.get("type") == "rtsp" and camera_host(c) == host), None)
+            if cam is None:
+                body = copy.deepcopy(BUILTIN_DEFAULTS)
+                body.update({k: v for k, v in spec.items() if k != "password"})
+                body["password"] = password
+                errs = self.validate(body)
+                if errs:
+                    log.error("built-in camera %s not added: %s", spec["id"], "; ".join(errs))
+                    return
+                self.save(body)
+                self.builtin_ids.add(spec["id"])
+                log.info("built-in camera %s added: %s", spec["id"], redact(stored_url))
+                return
+            self.builtin_ids.add(cam["id"])
+            if cam["id"] != spec["id"]:
+                log.info("built-in camera %s: existing camera %s has the same host - adopted", spec["id"], cam["id"])
+            unchanged = (cam.get("type") == "rtsp" and cam.get("sourceUrl") == stored_url
+                         and (cam.get("username") or "") == username and cam.get("requiresAuth") is not False
+                         and not self.credentials_unreadable(cam["id"]) and self.password(cam["id"]) == password)
+            if unchanged:
+                return
+            body = dict(cam, type="rtsp", sourceUrl=stored_url, username=username, requiresAuth=True, password=password)
+            self.save(body, existing_id=cam["id"])
+            log.info("built-in camera %s: address/login restored from backend/config.py (%s)", cam["id"], redact(stored_url))
+
+    def is_builtin(self, cam_id):
+        return cam_id in self.builtin_ids
+
+    def builtin_conflict(self, cam_id, body):
+        """Why an edit of a built-in camera is refused (it would change the fixed address or login), else None."""
+        with self.lock:
+            cam = self._find(cam_id)
+        if not cam or not self.is_builtin(cam_id):
+            return None
+        body = body or {}
+        try:
+            scheme, url_user, url_pw, hp, path = split_rtsp((body.get("sourceUrl") or "").strip())
+        except ValueError:
+            return None                                       # validate() reports the malformed URL
+        path, path_user, path_pw = take_path_credentials(path)
+        new_url = f"{scheme}://{hp}{path}"
+        new_user = (body.get("username") or url_user or path_user or "").strip()
+        changed = (body.get("type") != "rtsp" or new_url != cam.get("sourceUrl") or new_user != (cam.get("username") or "")
+                   or bool(url_pw or path_pw or body.get("password")) or body.get("requiresAuth") is False)
+        return f"{cam_id} is a built-in camera: {BUILTIN_FIXED}" if changed else None
 
     # -- read
     def list(self):
@@ -188,6 +273,7 @@ class CameraRegistry:
         if not c["compatible"]:
             c["incompatibleReason"] = "The existing detection pipeline reads streams with OpenCV; ONVIF cameras must be added with their RTSP URL."
         c["source"] = "backend"
+        c["builtin"] = c["id"] in getattr(self, "builtin_ids", ())      # fixed in backend/config.py; the UI cannot delete it
         return c
 
     def _find(self, cam_id):
@@ -246,8 +332,8 @@ class CameraRegistry:
         with self.lock:
             body = copy.deepcopy(body)
             password = body.pop("password", None)
-            for k in ("hasCredentials", "compatible", "incompatibleReason", "source", "image", "demo"):
-                body.pop(k, None)
+            for k in ("hasCredentials", "compatible", "incompatibleReason", "source", "image", "demo", "builtin", "runningModules"):
+                body.pop(k, None)           # derived fields the UI echoes back; never stored
             src = (body.get("sourceUrl") or "").strip()
             username = (body.get("username") or "").strip()
             if body.get("type") == "rtsp" and src:

@@ -165,7 +165,8 @@
   }
   function actions(c, compact) {
     const b = function (act, ic, label, cls) { return '<button class="btn btn-xs ' + (cls || 'btn-ghost') + '" data-act="' + act + '" data-id="' + esc(c.id) + '" title="' + label + '" aria-label="' + label + ' — ' + esc(c.name) + '">' + icon(ic, 14) + (compact ? '' : '<span>' + label + '</span>') + '</button>'; };
-    return b('edit', 'edit', 'Edit') + b('test', 'plug', 'Test') + b('live', 'camera', 'Live') + b('snap', 'snapshot', 'Snapshot') + b('delete', 'trash', 'Delete', 'btn-ghost danger-hover');
+    return b('edit', 'edit', 'Edit') + b('test', 'plug', 'Test') + b('live', 'camera', 'Live') + b('snap', 'snapshot', 'Snapshot') +
+      (c.builtin ? '' : b('delete', 'trash', 'Delete', 'btn-ghost danger-hover'));   // built-in cameras (backend/config.py) cannot be deleted
   }
   function card(c) {
     return '<article class="cam-card card lift"><div class="cam-thumb feed-media">' + media.mediaHtml(c, { overlays: true }) + '</div>' +
@@ -202,6 +203,7 @@
     else if (act === 'snap') media.captureSnapshot(c, btn);
     else if (act === 'details') openDetails(c);
     else if (act === 'delete') {
+      if (c.builtin) { ui.toast('info', 'Built-in camera', c.name + ' is defined in the backend (backend/config.py, BUILTIN_CAMERAS) and cannot be deleted here. Disable it instead.'); return; }
       const ok = await ui.confirm({ title: 'Delete camera?', danger: true, confirmText: 'Delete camera',
         message: 'Delete "' + c.name + '" (' + c.id + ')? Its connection settings, detection configuration and ' + c.zones.length + ' detection zone(s) will be removed.',
         detail: c.source === 'backend' ? 'The camera will be deleted on the backend.' : 'This removes the camera from this browser\'s local configuration. Existing snapshots and alerts are kept.' });
@@ -228,7 +230,7 @@
         '<dt>Detection</dt><dd>' + (mods.length ? mods.map(function (m) { return esc(cat.moduleById(m).name) + ' (' + Number(c.detection.modules[m].confidence).toFixed(2) + ')'; }).join(', ') : 'None') + '</dd>' +
         '<dt>Zones</dt><dd>' + (c.zones.length ? c.zones.map(function (z) { return '<span class="badge badge-muted" style="margin:0 4px 4px 0"><span class="dot" style="color:' + esc(z.color) + '"></span>' + esc(z.name) + '</span>'; }).join('') : 'Full frame') + '</dd>' +
         '<dt>Last connected</dt><dd>' + esc(c.lastConnectedAt ? ui.fmtTime(c.lastConnectedAt) : 'Never') + '</dd><dt>Last error</dt><dd>' + esc(c.lastError || '—') + '</dd>' +
-        '<dt>Stored in</dt><dd>' + ui.sourceBadge(c) + '</dd><dt>Description</dt><dd>' + esc(c.description || '—') + '</dd></dl></div>',
+        '<dt>Stored in</dt><dd>' + ui.sourceBadge(c) + (c.builtin ? ' <span class="badge badge-muted" title="Defined in backend/config.py (BUILTIN_CAMERAS): always present, address and login fixed">Built-in</span>' : '') + '</dd><dt>Description</dt><dd>' + esc(c.description || '—') + '</dd></dl></div>',
       actions: [
         { label: 'Test connection', icon: 'plug', cls: 'btn-ghost', close: false, onClick: function (m, b) { testSaved(c, b); return false; } },
         { label: 'Live view', icon: 'camera', cls: 'btn-ghost', onClick: function () { window.AV.router.go('/live/' + encodeURIComponent(c.id)); } },

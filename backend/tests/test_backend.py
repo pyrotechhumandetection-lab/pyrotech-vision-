@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT.parent))                    # repository root -> "ba
 _tmp = tempfile.mkdtemp(prefix="aiv-test-")
 os.environ["AIV_DATA_DIR"] = _tmp           # never touch the real data folder
 os.environ["AIV_SNAPSHOT_DIR"] = os.path.join(_tmp, "snapshots")
+os.environ["AIV_BUILTIN_CAMERAS"] = "0"     # the shared test data folder starts empty; BuiltinCameraTests switch seeding on
 
 import backend  # noqa: E402,F401  (sets OpenCV env first)
 from backend import config  # noqa: E402
@@ -104,6 +105,81 @@ class RegistryTests(unittest.TestCase):
         # re-entering the password fixes it
         reg.save({**reg.get("T2"), "password": "newpass"}, existing_id="T2")
         self.assertEqual(reg.resolve_source(reg.get("T2")), "rtsp://admin:newpass@10.0.0.8/s")
+
+
+class BuiltinCameraTests(unittest.TestCase):
+    """config.BUILTIN_CAMERAS: cameras that are part of the software and seeded into the data folder at every start."""
+    URL = "rtsp://10.0.0.184:554/user=admin_password=s3cret_channel=1_stream=0.sdp?real_stream"
+    STORED = "rtsp://10.0.0.184:554/user={user}_password={password}_channel=1_stream=0.sdp?real_stream"
+
+    def setUp(self):
+        self._saved = (config.DATA_DIR, config.BUILTIN_CAMERAS, config.BUILTIN_CAMERAS_ENABLED)
+        config.DATA_DIR = Path(tempfile.mkdtemp(prefix="aiv-builtin-"))      # a fresh box
+        config.BUILTIN_CAMERAS = [{"id": "CAM-184", "name": "Road camera", "type": "rtsp", "sourceUrl": self.URL}]
+        config.BUILTIN_CAMERAS_ENABLED = True
+
+    def tearDown(self):
+        config.DATA_DIR, config.BUILTIN_CAMERAS, config.BUILTIN_CAMERAS_ENABLED = self._saved
+
+    def test_added_on_first_start_login_kept_out_of_the_url(self):
+        reg = CameraRegistry()
+        cam = reg.get("CAM-184")
+        self.assertIsNotNone(cam)
+        self.assertEqual(cam["sourceUrl"], self.STORED)
+        self.assertEqual(cam["username"], "admin")
+        self.assertTrue(cam["enabled"])
+        self.assertTrue(cam["detection"]["modules"]["twhelmet"]["enabled"])
+        self.assertEqual(reg.resolve_source(cam), self.URL)
+        self.assertNotIn("s3cret", (config.DATA_DIR / "cameras.json").read_text())
+        pub = reg.public(cam)
+        self.assertTrue(pub["builtin"] and pub["hasCredentials"])
+        self.assertNotIn("s3cret", str(pub))
+        self.assertEqual(reg.validate(reg.get("CAM-184"), existing_id="CAM-184"), [])
+
+    def test_second_start_keeps_ui_edits_and_adds_nothing(self):
+        reg = CameraRegistry()
+        cam = reg.get("CAM-184")
+        reg.save({**cam, "name": "Renamed", "enabled": False, "location": "Gate 2"}, existing_id="CAM-184")
+        reg2 = CameraRegistry()
+        self.assertEqual([c["id"] for c in reg2.list()], ["CAM-184"])
+        again = reg2.get("CAM-184")
+        self.assertEqual((again["name"], again["enabled"], again["location"]), ("Renamed", False, "Gate 2"))
+        self.assertEqual(reg2.resolve_source(again), self.URL)
+
+    def test_lost_password_is_restored(self):
+        reg = CameraRegistry()
+        reg.creds.data.pop("CAM-184")              # credentials.json lost / wiped
+        reg._save_creds()
+        self.assertEqual(reg.resolve_source(reg.get("CAM-184")), self.STORED.replace("{user}", "admin").replace("{password}", ""))
+        reg2 = CameraRegistry()
+        self.assertEqual(reg2.resolve_source(reg2.get("CAM-184")), self.URL)
+
+    def test_existing_camera_for_the_same_host_is_adopted(self):
+        config.BUILTIN_CAMERAS_ENABLED = False
+        reg = CameraRegistry()                      # the user added the device earlier under another id and URL
+        reg.save({"id": "CAM-02", "name": "Old entry", "type": "rtsp", "sourceUrl": "rtsp://10.0.0.184:554/old/path",
+                  "username": "viewer", "password": "old", "enabled": True})
+        config.BUILTIN_CAMERAS_ENABLED = True
+        reg2 = CameraRegistry()
+        self.assertEqual([c["id"] for c in reg2.list()], ["CAM-02"])      # no second connection to the same camera
+        self.assertTrue(reg2.is_builtin("CAM-02"))
+        self.assertEqual(reg2.resolve_source(reg2.get("CAM-02")), self.URL)
+        self.assertEqual(reg2.get("CAM-02")["name"], "Old entry")
+
+    def test_address_and_login_cannot_be_changed_from_the_ui(self):
+        reg = CameraRegistry()
+        cam = reg.public(reg.get("CAM-184"))        # what the camera form sends back (no secret in the URL)
+        self.assertIsNone(reg.builtin_conflict("CAM-184", {**cam, "name": "New name"}))
+        for change in ({"sourceUrl": "rtsp://10.0.0.99:554/other"}, {"password": "new"}, {"username": "root"},
+                       {"requiresAuth": False}, {"type": "file"},
+                       {"sourceUrl": "rtsp://10.0.0.184:554/user=admin_password=other_channel=1_stream=0.sdp?real_stream"}):
+            msg = reg.builtin_conflict("CAM-184", {**cam, **change})
+            self.assertIn("built-in camera", msg or "", change)
+        self.assertIsNone(reg.builtin_conflict("CAM-999", {"sourceUrl": "rtsp://x/y"}))   # not built-in: no opinion
+
+    def test_switched_off_by_env(self):
+        config.BUILTIN_CAMERAS_ENABLED = False
+        self.assertEqual(CameraRegistry().list(), [])
 
 
 class ModuleTests(unittest.TestCase):

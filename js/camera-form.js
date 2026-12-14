@@ -270,6 +270,18 @@
     q('snapshotSource').addEventListener('change', function () { m.snapshotSource = q('snapshotSource').value; });
     q('reconnect').addEventListener('change', function () { m.reconnect = q('reconnect').value; root.querySelector('.cf-retry').classList.toggle('hidden', m.reconnect !== 'auto'); });
     syncAuth();
+    if (m.builtin) lockBuiltin();
+  }
+  /** Built-in camera (backend/config.py BUILTIN_CAMERAS): the backend keeps its address and login fixed and refuses
+   *  changes to them, so those fields are shown read-only; name, line, modules and zones stay editable. */
+  function lockBuiltin() {
+    const q = function (id) { return root.querySelector('#cf-' + id); };
+    const note = ' Built-in camera: its address and login are fixed in the backend (backend/config.py, BUILTIN_CAMERAS).';
+    ['sourceUrl', 'username', 'password'].forEach(function (k) { const el = q(k); el.readOnly = true; el.setAttribute('aria-readonly', 'true'); el.title = note.trim(); });
+    q('password').placeholder = 'Stored on the backend';
+    q('eye').disabled = true; q('auth').disabled = true; q('type').disabled = true;
+    const warn = q('sourceUrl-warn');
+    if (warn) warn.innerHTML = icon('info', 13) + ' ' + esc(note.trim());
   }
   function syncAuth() {
     const on = m.requiresAuth;

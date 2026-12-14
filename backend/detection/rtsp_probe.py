@@ -167,12 +167,7 @@ def frame_to_data_url(frame, max_width=1280, quality=80):
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode() if ok else None
 
 
-# TEMPORARY - hardcoded test stream to verify the live feed. Remove after testing.
-TEMP_TEST_RTSP_URL = "rtsp://192.168.192.184:554/user=admin_password=tlJwpbo6_channel=1_stream=0.sdp?real_stream"
-
-
 def test_source(source, timeout):
-    source = TEMP_TEST_RTSP_URL   # TEMPORARY override - remove after testing
     codec = None
     t0 = time.time()
     if isinstance(source, str) and source.lower().startswith(("rtsp://", "rtsps://")):

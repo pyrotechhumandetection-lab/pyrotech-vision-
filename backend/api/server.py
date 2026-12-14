@@ -345,6 +345,9 @@ def camera_put(app, q, body, cid):
     errs = app.registry.validate(body or {}, existing_id=cid)
     if errs:
         raise ApiError(422, "INVALID_CONFIG", "; ".join(errs))
+    fixed = app.registry.builtin_conflict(cid, body)     # built-in camera: address/login come from backend/config.py
+    if fixed:
+        raise ApiError(409, "BUILTIN_CAMERA", fixed)
     pub = app.registry.save(body, existing_id=cid)
     new = app.registry.get(cid)
     changed = any(old.get(k) != new.get(k) for k in ("type", "sourceUrl", "username", "streamProfile", "customStream",
@@ -356,6 +359,9 @@ def camera_put(app, q, body, cid):
 @route("DELETE", r"/cameras/(?P<cid>[^/]+)")
 def camera_delete(app, q, body, cid):
     app.camera_or_404(cid)
+    if app.registry.is_builtin(cid):
+        raise ApiError(409, "BUILTIN_CAMERA", f"{cid} is a built-in camera and cannot be deleted - remove it from "
+                       "BUILTIN_CAMERAS in backend/config.py and restart the backend (or disable the camera)")
     s = app.sessions.get(cid)
     if s:
         s.modules.clear()
