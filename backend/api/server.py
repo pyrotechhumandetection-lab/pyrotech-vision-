@@ -201,6 +201,11 @@ class App:
                 lat.append(mt["inferenceMs"])
             if mt["cameraFps"] is not None:
                 cam_fps.append(mt["cameraFps"])
+        for cid in list(self.sessions.opening):          # cameras whose connection is being opened right now (no session yet)
+            if cid not in self.sessions.sessions:
+                cam = self.registry.get(cid) or {}
+                out["sessions"].append({"cameraId": cid, "cameraIp": camera_host(cam), "state": "connecting", "modules": [], "viewers": 0,
+                                        "connection": self.sessions.connection_info(cid)})
         out["runtime"] = {**runtime.snapshot(), "gate": runtime.GATE.stats(), "errors": runtime.STATE["errors"]}
         ws = self.events.writer_stats
         out["eventWriter"] = {"jobs": ws["jobs"], "msAvg": round(ws["msTotal"] / ws["jobs"], 1) if ws["jobs"] else None,
@@ -372,8 +377,8 @@ def camera_status(app, q, body, cid):
     s = app.sessions.get(cid)
     pub = app.public_camera(cam)
     return {"success": True, "cameraId": cid, "status": pub.get("status"), "lastConnectedAt": cam.get("lastConnectedAt"),
-            "lastError": cam.get("lastError"), "session": None if not s else {"state": s.state, "modules": sorted(s.modules),
-                                                                                "viewers": s.viewers, "metrics": s.metrics}}
+            "lastError": cam.get("lastError"), "connection": app.sessions.connection_info(cid),
+            "session": None if not s else {"state": s.state, "modules": sorted(s.modules), "viewers": s.viewers, "metrics": s.metrics}}
 
 
 @route("POST", r"/cameras/test-connection")
@@ -742,6 +747,10 @@ def mod_events(app, q, body, mod):
 class Handler(BaseHTTPRequestHandler):
     server_version = "AIVISION-backend/" + __version__
     protocol_version = "HTTP/1.1"
+    # Socket inactivity timeout. Without it a live-view connection whose browser vanished (laptop sleep, Wi-Fi
+    # drop) blocks its handler thread in write() for as long as TCP keeps retrying and keeps its viewer slot, so
+    # the camera session is never released. 120 s is far above any legitimate pause between two writes.
+    timeout = 120
     app = None
 
     def log_message(self, fmt, *args):
@@ -820,7 +829,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "NOT_FOUND", f"No endpoint {method} {path}")
         except (ApiError, SessionError) as e:
             try:
-                self._send_json(e.status, {"success": False, "error_code": e.code, "code": e.code, "message": e.message})
+                err = {"success": False, "error_code": e.code, "code": e.code, "message": e.message}
+                if e.code == "CAMERA_RECONNECTING":        # tell the UI when the backend's own next attempt is due
+                    m = re.match(r"^/api/cameras/([^/]+)/", path)
+                    if m:
+                        err["connection"] = self.app.sessions.connection_info(m.group(1))
+                self._send_json(e.status, err)
             except ConnectionError:
                 pass   # client (e.g. a closed live-stream <img>) already went away
         except ConnectionError:

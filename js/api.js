@@ -49,14 +49,32 @@
     }
   }
 
+  /* Backend connection state (one state machine for the whole UI):
+   *   connecting    first check not finished yet
+   *   connected     last health check succeeded
+   *   reconnecting  a check failed after the backend was connected; data and live streams are KEPT and the
+   *                 check is repeated on a short schedule (3, 5, 8, 12, 20, 30 s). One slow or lost answer
+   *                 must not tear down every working stream and wipe every list.
+   *   disconnected  LOST_AFTER consecutive failures, or failing for LOST_AFTER_MS since the first failed
+   *                 check of the streak: data is cleared, pages re-render in their "backend not connected"
+   *                 form, polling continues at the same schedule so the connection comes back without a
+   *                 page reload.
+   * `connected` stays the boolean the rest of the app keys off: true while connected or reconnecting. */
+  const LOST_AFTER = 3, LOST_AFTER_MS = 25000;
+  const RETRY_SCHEDULE = [3000, 5000, 8000, 12000, 20000, 30000];
   const status = {
-    connected: false,     // true only after a successful /system/health
+    connected: false,     // true only after a successful /system/health (kept while reconnecting)
+    state: 'connecting',
     checked: false,
     checking: false,
     checkedAt: null,
+    lastOkAt: null,
+    failingSince: null,   // start of the first failed check of the current streak
+    failures: 0,          // consecutive failed checks
     error: null,
     info: null            // health payload from backend
   };
+  const listeners = [];   // onChange(fn): called after every health check with (status, previousState)
 
   function base() {
     let b = (window.AV.state && window.AV.state.prefs && window.AV.state.prefs().apiBase) || cfg.apiBase || '/api';
@@ -108,34 +126,70 @@
     return data;
   }
 
-  async function checkHealth() {
+  let inflight = null;
+  function checkHealth() {
+    if (inflight) return inflight;          // single-flight: a check already running answers every caller
+    inflight = doCheck().finally(function () { inflight = null; });
+    return inflight;
+  }
+  async function doCheck() {
     status.checking = true;
-    // A connected backend is declared lost only after two failed checks in a row: one slow answer (busy GPU
-    // box, Colab proxy round trip) must not tear down every live stream and show "connection lost".
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const info = await request('GET', ENDPOINTS.health, undefined, { timeout: attempt ? 10000 : 6000 });
-        status.connected = !!info && (info.status === 'ok' || info.ok === true || info.healthy === true);
-        status.error = status.connected ? null : 'Health endpoint did not report an OK status.';
-        status.info = info;
-        break;
-      } catch (e) {
-        if (attempt === 0 && status.connected && e.kind !== 'http') {
-          console.warn('[PYROTECH] health check failed once, retrying:', e.message);
-          await new Promise(function (r) { setTimeout(r, 1500); });
-          continue;
-        }
-        status.connected = false;
-        status.error = e.message;
-        status.info = null;
-        break;
+    const prev = status.state, started = Date.now();
+    let ok = false, info = null, err = null;
+    try {
+      info = await request('GET', ENDPOINTS.health, undefined, { timeout: status.state === 'connected' ? 6000 : 8000 });
+      ok = !!info && (info.status === 'ok' || info.ok === true || info.healthy === true);
+      if (!ok) err = (info && info.message) || 'Health endpoint did not report an OK status.';
+    } catch (e) {
+      err = e.message;
+    }
+    const now = Date.now();
+    if (ok) {
+      status.failures = 0;
+      status.failingSince = null;
+      status.lastOkAt = now;
+      status.state = 'connected';
+      status.connected = true;
+      status.error = null;
+      status.info = info;
+    } else {
+      status.failures += 1;
+      if (!status.failingSince) status.failingSince = started;
+      status.error = err;
+      status.info = null;
+      if (prev === 'connected' || prev === 'reconnecting') {
+        const lost = status.failures >= LOST_AFTER || now - status.failingSince >= LOST_AFTER_MS;
+        status.state = lost ? 'disconnected' : 'reconnecting';
+      } else {
+        status.state = 'disconnected';
       }
+      status.connected = status.state === 'reconnecting';
     }
     status.checking = false;
     status.checked = true;
-    status.checkedAt = new Date().toISOString();
+    status.checkedAt = new Date(now).toISOString();
+    if (status.state !== prev) console.info('[PYROTECH] backend ' + prev + ' -> ' + status.state + (err ? ' (' + err + ')' : ''));
+    listeners.forEach(function (fn) { try { fn(status, prev); } catch (e) { console.error(e); } });
     return status;
   }
+  /** Milliseconds until the next health check for the current state (steady 30 s when connected, else the retry schedule). */
+  function nextCheckMs() {
+    if (status.state === 'connected') return cfg.healthPollMs;
+    return RETRY_SCHEDULE[Math.min(RETRY_SCHEDULE.length - 1, Math.max(0, status.failures - 1))];
+  }
+  /** A data request failed with a transport error while the backend was connected: tell the health
+   *  checker so the next check happens within a couple of seconds instead of up to 30 s later. */
+  let suspectAt = 0;
+  function suspect(e) {
+    if (!e || e.kind === 'http' || e.kind === 'parse') return false;   // the backend answered: it is up
+    if (status.state !== 'connected' || inflight) return false;
+    const now = Date.now();
+    if (now - suspectAt < 2000) return false;
+    suspectAt = now;
+    listeners.forEach(function (fn) { try { fn(status, status.state, 'suspect'); } catch (x) { console.error(x); } });
+    return true;
+  }
+  function onChange(fn) { listeners.push(fn); }
 
   function requireBackend(what) {
     if (!status.connected) {
@@ -150,6 +204,9 @@
     base: base,
     request: request,
     checkHealth: checkHealth,
+    nextCheckMs: nextCheckMs,
+    suspect: suspect,
+    onChange: onChange,
 
     cameras: {
       list: function () { requireBackend('Loading cameras'); return request('GET', ENDPOINTS.cameras); },

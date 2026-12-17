@@ -272,7 +272,16 @@
     return !failed;
   }
 
-  async function refreshFromBackend(which) {
+  // Pollers run one at a time each: a slow backend answer must not pile up overlapping requests
+  // (the old setInterval pollers could have several /cameras + /system/metrics in flight at once).
+  let refreshing = null, camerasPoll = null, eventsPoll = null;
+  function refreshFromBackend(which) {
+    if (!which && refreshing) return refreshing;
+    const pr = doRefresh(which);
+    if (!which) refreshing = pr.finally(function () { refreshing = null; });
+    return pr;
+  }
+  async function doRefresh(which) {
     if (!api.status.connected) {
       ['cameras', 'alerts', 'snapshots', 'detections', 'modules', 'metrics', 'storage'].forEach(function (k) { remote[k] = null; });
       return;
@@ -310,6 +319,11 @@
           : (data && Array.isArray(data.items) ? data.items.map(fromBackend) : data);
         delete remote.errors[k];
       } catch (e) {
+        // A transport failure keeps the last good data and leaves the error map alone: the health checker
+        // decides whether the backend is lost, and the pages must not re-render (and restart their live
+        // streams) just because one poll timed out. An answer from the backend (HTTP error) replaces the
+        // data with the error as before.
+        if (e && (e.kind === 'network' || e.kind === 'timeout')) { api.suspect(e); return; }
         remote[k] = null;
         remote.errors[k] = e.message;
       }
@@ -344,16 +358,24 @@
   /** Poll cameras + running sessions (every few seconds). Structural changes emit 'cameras'
    *  (pages re-render); status / session changes emit 'camstatus' (updated in place, so live
    *  streams are not restarted). */
-  async function pollCameras() {
-    if (!api.status.connected) return;
+  function pollCameras() {
+    if (!api.status.connected) return Promise.resolve();
+    if (camerasPoll) return camerasPoll;               // previous poll still running: do not stack another
+    camerasPoll = doPollCameras().finally(function () { camerasPoll = null; });
+    return camerasPoll;
+  }
+  async function doPollCameras() {
     const before = { s: camSig(remote.cameras, CAM_STRUCT), t: camSig(remote.cameras, CAM_STATUS), m: sessSig(remote.metrics) };
+    let failed = null;
+    const transport = function (e) { return e && (e.kind === 'network' || e.kind === 'timeout'); };
     try {
       const data = await api.cameras.list();
       remote.cameras = (Array.isArray(data) ? data : (data && data.items) || []).map(fromBackend);
       delete remote.errors.cameras;
-    } catch (e) { remote.errors.cameras = e.message; }
+    } catch (e) { if (!transport(e)) remote.errors.cameras = e.message; failed = e; }
     try { remote.metrics = await api.system.metrics(); delete remote.errors.metrics; }
-    catch (e) { remote.errors.metrics = e.message; }
+    catch (e) { if (!transport(e)) remote.errors.metrics = e.message; failed = failed || e; }
+    if (failed) api.suspect(failed);                   // transport error: health check within 2 s instead of 30 s
     if (camSig(remote.cameras, CAM_STRUCT) !== before.s) emit('cameras');
     else if (camSig(remote.cameras, CAM_STATUS) !== before.t || sessSig(remote.metrics) !== before.m) emit('camstatus');
     emit('metrics');
@@ -366,8 +388,13 @@
   }
 
   /** Lightweight poll for new events (alerts / detections / snapshots). Emits only what changed. */
-  async function pollEvents() {
-    if (!api.status.connected) return;
+  function pollEvents() {
+    if (!api.status.connected) return Promise.resolve();
+    if (eventsPoll) return eventsPoll;
+    eventsPoll = doPollEvents().finally(function () { eventsPoll = null; });
+    return eventsPoll;
+  }
+  async function doPollEvents() {
     // Download the alert / detection / snapshot lists only when the backend reports a change
     // (they are up to 5000 records each; re-sending them every 5 s loads a busy backend).
     let version = null, info = null;
@@ -375,7 +402,10 @@
       info = await api.system.eventsVersion();
       version = (info && info.version) || null;
       if (version && version === lastEventsVersion && remote.alerts && remote.detections && remote.snapshots) return;
-    } catch (e) { version = info = null; }   // older backend without /events/version: full reload as before
+    } catch (e) {
+      if (e && (e.kind === 'network' || e.kind === 'timeout')) { api.suspect(e); return; }   // backend not answering: keep the lists
+      version = info = null;   // older backend without /events/version: full reload as before
+    }
     const sig = function (list) { return list ? list.length + '|' + (list[0] && (list[0].id + list[0].status)) + '|' + list.filter(function (a) { return a.status === 'acknowledged'; }).length : 'x'; };
     const before = { alerts: sig(remote.alerts), detections: sig(remote.detections), snapshots: sig(remote.snapshots) };
     const ok = await syncEventLists(info);

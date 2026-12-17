@@ -170,8 +170,10 @@
   const LIVE = {
     processing: ['badge-success', 'Active · detecting', 'dot-success pulse'],
     connected: ['badge-success', 'Active · streaming', 'dot-success pulse'],
-    connecting: ['badge-warning', 'Connecting…', 'dot-warning'],
+    connecting: ['badge-warning', 'Connecting…', 'dot-warning pulse'],
     disconnected: ['badge-danger', 'Disconnected · reconnecting', 'dot-danger'],
+    reconnecting: ['badge-danger', 'Disconnected · reconnecting', 'dot-danger pulse'],
+    failed: ['badge-danger', 'Unreachable · still retrying', 'dot-danger'],
     error: ['badge-danger', 'Stream error', 'dot-danger']
   };
   /** Live activity of a camera: running backend session first, otherwise its last known status. */

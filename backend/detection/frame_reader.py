@@ -14,6 +14,11 @@ Additions for the API (behaviour of the read/reconnect loop is unchanged):
     frame is discarded and counted (queue_dropped) - an explicit, measured overload policy.
   * gaps in the stream's own timestamps (frames the camera / network never delivered) are counted
     separately (camera_gaps), so application-side and camera-side frame loss can be told apart.
+  * ONE reconnect process per reader with back-off (2, 4, 8, 10, 10 s between attempts instead of a fixed
+    0.5-2 s), an explicit connection state (connected / reconnecting / failed, see state and connection()),
+    an interruptible wait so release() returns promptly, and no capture left open when release() races a
+    reopen. The reader thread survives unexpected exceptions (logged, treated as a lost stream), so a camera
+    can never end up in a state where nothing retries it any more.
 """
 import logging
 import threading
@@ -28,9 +33,14 @@ log = logging.getLogger("aivision.reader")
 
 
 class LatestFrameReader:
-    def __init__(self, source, open_timeout_sec=10.0, tag=None):
+    def __init__(self, source, open_timeout_sec=10.0, tag=None, preflight=None):
         self.source = source
         self.tag = tag               # OS thread name of the reader (perf monitor), e.g. "rd:CAM-01"
+        # optional cheap check run before every REOPEN attempt: returns (code, message, ...) with code None
+        # when the camera delivers data. A camera that is down is then counted as a failed attempt without
+        # an OpenCV open (which is serialised process-wide and costs the full open timeout). The initial
+        # open is done by the caller after its own pre-check.
+        self.preflight = preflight
         self.read_cpu_ms = None      # CPU time of this reader thread per frame (demux + conversion; EMA)
         self.open_timeout_ms = int(open_timeout_sec * 1000)
         self.lock = threading.Lock()
@@ -59,9 +69,93 @@ class LatestFrameReader:
         self.frames_since_open = 0
         self.opened_at = None
         self.reconnect_attempts = 0
+        # Connection state of this reader (one reconnect process per reader, with back-off):
+        #   connected     frames are being decoded
+        #   reconnecting  the stream was lost (or never opened) and the next attempt is scheduled
+        #   failed        FAILED_AFTER consecutive attempts failed - still retrying at the slowest pace
+        self.consecutive_failures = 0
+        self.next_retry_at = None    # time.time() of the next reopen attempt while reconnecting / failed
+        self.state_since = time.time()
         self.cap = self._open()
+        if not self.cap.isOpened():
+            self.consecutive_failures = 1
+            self.next_retry_at = time.time() + self.backoff_seconds(1)
         self.thread = threading.Thread(target=self._update, name=tag or "frame-reader", daemon=True)
         self.thread.start()
+
+    # Back-off between reopen attempts: 2, 4, 8, 10, 10 ... s (the first retry is quick, a long outage is
+    # polled at a pace a camera and its switch can live with instead of twice a second, and a camera that
+    # comes back is picked up within ~10 s at the slowest pace).
+    BACKOFF = (2.0, 4.0, 8.0, 10.0, 10.0)
+    FAILED_AFTER = 5                 # consecutive failed attempts before the state is reported as "failed"
+
+    @classmethod
+    def backoff_seconds(cls, consecutive_failures):
+        return cls.BACKOFF[min(len(cls.BACKOFF), max(1, int(consecutive_failures))) - 1]
+
+    @property
+    def state(self):
+        if self.stopped:
+            return "stopped"
+        if self.ok and self.cap is not None and self.cap.isOpened():
+            return "connected"
+        return "failed" if self.consecutive_failures >= self.FAILED_AFTER else "reconnecting"
+
+    def connection(self):
+        """Snapshot of the reconnect process for status / metrics (never estimated)."""
+        now = time.time()
+        return {"state": self.state, "attempts": self.reconnect_attempts, "consecutiveFailures": self.consecutive_failures,
+                "nextRetryInSec": (round(max(0.0, self.next_retry_at - now), 1) if self.next_retry_at and not self.ok else None),
+                "sinceSec": round(now - self.state_since, 1), "lastError": self.last_error, "lastReopenError": self.last_reopen_error}
+
+    def _sleep(self, seconds):
+        """Interruptible wait: returns early when release() is called."""
+        end = time.time() + seconds
+        while not self.stopped and time.time() < end:
+            time.sleep(min(0.1, max(0.0, end - time.time())))
+
+    def _reopen(self):
+        """One reopen attempt with back-off bookkeeping. Returns True when the stream is open again."""
+        t_o = time.time()
+        self.reconnect_attempts += 1
+        if self.preflight is not None:
+            try:
+                res = self.preflight()
+            except Exception as e:  # noqa: BLE001 - a probe error never blocks the real open
+                log.debug("[%s] preflight error: %s", self.tag or "reader", e)
+                res = None
+            if res and res[0]:
+                if self.stopped:
+                    return False
+                self._attempt_failed(t_o, res[1])
+                return False
+        cap = self._open()
+        if self.stopped:                     # release() happened while opening: never leave a stream behind
+            try:
+                cap.release()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        self.cap = cap
+        if cap.isOpened():
+            log.info("[%s] stream reopened in %.1f s (attempt %d)", self.tag or "reader", time.time() - t_o, self.reconnect_attempts)
+            # counters are reset by the first FRAME, not by the handshake: a camera that accepts the RTSP
+            # session but never sends video would otherwise look like a fresh failure every time
+            self.last_reopen_error, self.next_retry_at = None, None
+            return True
+        self._attempt_failed(t_o)
+        return False
+
+    def _attempt_failed(self, t_o, why=None):
+        self.consecutive_failures += 1
+        wait = self.backoff_seconds(self.consecutive_failures)
+        self.next_retry_at = time.time() + wait
+        self.last_reopen_error = "reopen failed (attempt %d, %.1f s%s) - next try in %.0f s" % (
+            self.reconnect_attempts, time.time() - t_o, (": " + why) if why else "", wait)
+        if self.consecutive_failures in (1, 2, 3, self.FAILED_AFTER) or self.consecutive_failures % 10 == 0:   # no log flood
+            log.warning("[%s] %s", self.tag or "reader", self.last_reopen_error)
+        if self.consecutive_failures == self.FAILED_AFTER:
+            self.state_since = time.time()
 
     def _open(self):
         if isinstance(self.source, int):
@@ -90,78 +184,84 @@ class LatestFrameReader:
         if self.tag:
             name_thread(self.tag)
         while not self.stopped:
-            if not self.cap.isOpened():
-                time.sleep(0.5)
-                if self.stopped:
-                    break
-                self.reconnect_attempts += 1
-                self.cap = self._open()
-                if self.cap.isOpened():
-                    log.info("[%s] stream reopened (attempt %d)", self.tag or "reader", self.reconnect_attempts)
-                    self.reconnect_attempts, self.last_reopen_error = 0, None
-                else:
-                    self.last_reopen_error = "reopen failed (attempt %d)" % self.reconnect_attempts
-                    if self.reconnect_attempts in (1, 2, 5) or self.reconnect_attempts % 20 == 0:   # no log flood
-                        log.warning("[%s] %s", self.tag or "reader", self.last_reopen_error)
-                continue
-            c0 = time.thread_time()
-            ok, frame = self.cap.read()
-            if ok:
-                c = (time.thread_time() - c0) * 1000.0
-                self.read_cpu_ms = c if self.read_cpu_ms is None else 0.9 * self.read_cpu_ms + 0.1 * c
-            pts = None
-            if ok:
+            try:
+                self._step()
+            except Exception:  # noqa: BLE001 - a reader thread must never die silently: that camera would never reconnect
+                log.exception("[%s] reader error - treating it as a lost stream", self.tag or "reader")
                 try:
-                    pts = float(self.cap.get(cv2.CAP_PROP_POS_MSEC))
-                except Exception:
-                    pts = None
-            with self.lock:
-                was_ok = self.ok
-                self.ok = ok
-                if ok:
-                    self.latest_frame = frame
-                    self.seq += 1
-                    self.frames_read += 1
-                    self.frames_since_open += 1
-                    self.last_frame_time = self.latest_time = time.time()
-                    self._count_gap(pts)
-                    if self.queue is not None:
-                        if len(self.queue) >= self.queue_cap:
-                            self.queue.popleft()          # overload policy: drop the OLDEST, count it
-                            self.queue_dropped += 1
-                        self.queue.append((self.seq, frame, self.latest_time))
-                        self.queue_peak = max(self.queue_peak, len(self.queue))
-                        self.qcond.notify()
-                else:
-                    self._last_pts = None
-            if not ok:
-                if was_ok:
-                    self.disconnects += 1
-                    since = time.time() - self.last_frame_time if self.last_frame_time else None
-                    up = time.time() - self.opened_at if self.opened_at else None
-                    # OpenCV gives no error code: read() returns False on a socket close, a read timeout
-                    # (CAP_PROP_READ_TIMEOUT_MSEC = open timeout) or an unrecoverable decode error
-                    self.last_error = ("read failed after %d frames / %.0f s connected; last frame %.1f s before"
-                                       % (self.frames_since_open, up or 0, since or 0))
-                    log.warning("[%s] stream read failed - reconnecting (%s)", self.tag or "reader", self.last_error)
-                self.cap.release()
-                # original: sleep 2 s then reopen; sliced so stop() is responsive
-                for _ in range(20):
-                    if self.stopped:
-                        break
-                    time.sleep(0.1)
-                if not self.stopped:
-                    t_o = time.time()
-                    self.reconnect_attempts += 1
-                    self.cap = self._open()
-                    if self.cap.isOpened():
-                        log.info("[%s] stream reopened in %.1f s (attempt %d)", self.tag or "reader",
-                                 time.time() - t_o, self.reconnect_attempts)
-                        self.reconnect_attempts = 0
-                        self.last_reopen_error = None
-                    else:
-                        self.last_reopen_error = "reopen failed (attempt %d, %.1f s)" % (self.reconnect_attempts, time.time() - t_o)
-                        log.warning("[%s] %s", self.tag or "reader", self.last_reopen_error)
+                    self.cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+                with self.lock:
+                    self.ok = False
+                self.consecutive_failures += 1
+                self.next_retry_at = time.time() + self.backoff_seconds(self.consecutive_failures)
+                self._sleep(self.backoff_seconds(self.consecutive_failures))
+
+    def _step(self):
+        """One iteration of the reader: a reopen attempt when the stream is down, else one frame."""
+        if not self.cap.isOpened():
+            # wait for the scheduled attempt (back-off), then try once; release() interrupts the wait
+            if self.next_retry_at is None:
+                self.next_retry_at = time.time() + self.backoff_seconds(max(1, self.consecutive_failures))
+            self._sleep(max(0.0, self.next_retry_at - time.time()))
+            if not self.stopped:
+                self._reopen()
+            return
+        c0 = time.thread_time()
+        ok, frame = self.cap.read()
+        if ok:
+            c = (time.thread_time() - c0) * 1000.0
+            self.read_cpu_ms = c if self.read_cpu_ms is None else 0.9 * self.read_cpu_ms + 0.1 * c
+        pts = None
+        if ok:
+            try:
+                pts = float(self.cap.get(cv2.CAP_PROP_POS_MSEC))
+            except Exception:
+                pts = None
+        with self.lock:
+            was_ok = self.ok
+            self.ok = ok
+            if ok:
+                if not was_ok and (self.reconnect_attempts or self.consecutive_failures):   # stream is back: the process is over
+                    log.info("[%s] stream recovered after %d attempt(s)", self.tag or "reader", self.reconnect_attempts)
+                    self.reconnect_attempts, self.consecutive_failures = 0, 0
+                    self.last_reopen_error, self.next_retry_at = None, None
+                    self.state_since = time.time()
+                self.latest_frame = frame
+                self.seq += 1
+                self.frames_read += 1
+                self.frames_since_open += 1
+                self.last_frame_time = self.latest_time = time.time()
+                self._count_gap(pts)
+                if self.queue is not None:
+                    if len(self.queue) >= self.queue_cap:
+                        self.queue.popleft()          # overload policy: drop the OLDEST, count it
+                        self.queue_dropped += 1
+                    self.queue.append((self.seq, frame, self.latest_time))
+                    self.queue_peak = max(self.queue_peak, len(self.queue))
+                    self.qcond.notify()
+            else:
+                self._last_pts = None
+        if not ok:
+            if was_ok:
+                self.disconnects += 1
+                since = time.time() - self.last_frame_time if self.last_frame_time else None
+                up = time.time() - self.opened_at if self.opened_at else None
+                # OpenCV gives no error code: read() returns False on a socket close, a read timeout
+                # (CAP_PROP_READ_TIMEOUT_MSEC = open timeout) or an unrecoverable decode error
+                self.last_error = ("read failed after %d frames / %.0f s connected; last frame %.1f s before"
+                                   % (self.frames_since_open, up or 0, since or 0))
+                log.warning("[%s] stream read failed - reconnecting (%s)", self.tag or "reader", self.last_error)
+                self.state_since = time.time()
+            self.cap.release()
+            # first retry after 2 s (as before), then with back-off; the wait is interrupted by release().
+            # Every attempt that ends without a frame counts, including an open that succeeded but delivered nothing.
+            self.consecutive_failures += 1
+            self.next_retry_at = time.time() + self.backoff_seconds(self.consecutive_failures)
+            self._sleep(max(0.0, self.next_retry_at - time.time()))
+            if not self.stopped:
+                self._reopen()
 
     def _count_gap(self, pts):
         """Frames missing between two consecutive stream timestamps (camera / network side)."""

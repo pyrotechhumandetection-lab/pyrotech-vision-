@@ -38,6 +38,14 @@ class SessionError(Exception):
         self.code, self.message, self.status = code, redact(message), status
 
 
+# Session states while the camera stream is lost. Connection-state model of a session:
+#   connecting    -> connected / processing      (processing = a module analyses frames)
+#   connected     -> disconnected (no frame for >10 s) -> reconnecting (the reader retries with back-off)
+#                 -> failed (5 consecutive reopen attempts failed; retries continue every 30 s) -> connected again
+#   error         engine / open failure reported to the UI;  stopped = closed
+DOWN_STATES = ("disconnected", "reconnecting", "failed")
+
+
 class CameraSession:
     def __init__(self, manager, camera):
         self.mgr = manager
@@ -132,11 +140,15 @@ class CameraSession:
                 self.mgr.registry.update_status(self.camera_id, status="error", lastError=redact(msg))
             raise SessionError(code, msg, 502)
         if isinstance(source, str) and source.lower().startswith("rtsp://"):
-            # fast, specific failure (auth / wrong path / unreachable) before OpenCV starts retrying
-            c, m, _ = rtsp_describe(source, min(timeout, 5))
+            # fast, specific failure (auth / wrong path / unreachable / RTSP session without video) before OpenCV
+            # is involved: its open is serialised process-wide, so a dead camera must not get there
+            c, m, _ = rtsp_describe(source, min(timeout, 5), media_wait=timeout)
             if c:
                 fail("AUTH_FAILED" if c == "AUTH_FAILED" else "CAMERA_UNAVAILABLE", m)
         reader = LatestFrameReader(source, open_timeout_sec=timeout, tag=tag or f"rd:{self.camera_id}")
+        if isinstance(source, str) and source.lower().startswith("rtsp://"):
+            # the same check before every reopen; it stops early when the reader is released
+            reader.preflight = lambda: rtsp_describe(source, min(timeout, 5), media_wait=timeout, stop=lambda: reader.stopped)
         if not reader.wait_first_frame(timeout):
             reader.release()
             code, msg = "CAMERA_UNAVAILABLE", "No frame could be read from the camera within %.0f s" % timeout
@@ -508,6 +520,20 @@ class CameraSession:
 
     # ------------------------------------------------------------------ main loop
     def _loop(self):
+        """Supervisor: _loop_inner must never end because of an unexpected exception - the session would look
+        alive while nothing reads frames or reconnects any more. Such an exception is logged and the loop is
+        started again (the reader, engines and modules are instance state and survive)."""
+        faults = 0
+        while not self.stopping:
+            try:
+                self._loop_inner()
+                return
+            except Exception:  # noqa: BLE001
+                faults += 1
+                log.exception("session %s: unexpected error in the frame loop (restart %d)", self.camera_id, faults)
+                time.sleep(min(5.0, 0.5 * faults))
+
+    def _loop_inner(self):
         # OS thread name; the PyTorch / OpenMP threads this loop starts inherit it, so the perf monitor
         # shows the CPU of this camera's AI as "ai:<camera id>"
         runtime.name_thread(f"ai:{self.camera_id}")
@@ -528,7 +554,7 @@ class CameraSession:
                     win, win_read0 = self._new_window(now), self.reader.frames_read
                     self._manage_view_reader(now)
                 if item is None:
-                    if now - last_seen > max(5.0, config.CONNECT_TIMEOUT_SEC) and self.state != "disconnected":
+                    if now - last_seen > max(5.0, config.CONNECT_TIMEOUT_SEC) and self.state not in DOWN_STATES:
                         self._on_disconnect()
                     continue
                 seq, raw, captured = item
@@ -541,7 +567,7 @@ class CameraSession:
                     win, win_read0 = self._new_window(now), self.reader.frames_read
                     self._manage_view_reader(now)
                 if frame is None or seq == last_seq:
-                    if now - last_seen > max(5.0, config.CONNECT_TIMEOUT_SEC) and self.state != "disconnected":
+                    if now - last_seen > max(5.0, config.CONNECT_TIMEOUT_SEC) and self.state not in DOWN_STATES:
                         self._on_disconnect()
                     time.sleep(0.003)
                     continue
@@ -559,7 +585,7 @@ class CameraSession:
             if not queue_mode and (pv_on or count_on or obj_on) and seq - last_seq > 1 and last_seq >= 0:
                 self.metrics["framesDropped"] += seq - last_seq - 1     # decoded, but the AI was still busy
             last_seq, last_seen = seq, now
-            if self.state == "disconnected":
+            if self.state in DOWN_STATES:
                 self._on_reconnect()
             self.metrics["framesReceived"] = self.reader.frames_read
             self.metrics["lastFrameAt"] = now_iso()
@@ -789,6 +815,14 @@ class CameraSession:
         active = any(not v["paused"] for v in self.modules.values())
         n = w["n"]
         self._ease_rate()
+        conn = self.reader.connection()
+        if self.state in DOWN_STATES:        # disconnected -> reconnecting once the reader retries -> failed after 5 attempts
+            fine = "failed" if conn["consecutiveFailures"] >= self.reader.FAILED_AFTER else ("reconnecting" if (conn["attempts"] or conn["nextRetryInSec"] is not None) else "disconnected")
+            if fine != self.state:
+                self.state = fine
+                log.info("camera %s: %s (%s)", self.camera_id, fine, conn.get("lastReopenError") or conn.get("lastError") or "")
+        conn["session"] = self.state
+        m["connection"] = conn
         m["cameraFps"] = m["receivedFps"] = round((self.reader.frames_read - read0) / el, 1)
         m["streamFps"] = self.reader.nominal_fps
         m["processingFps"] = m["processedFps"] = round(w["proc"] / el, 1) if active else None
@@ -1018,8 +1052,8 @@ class CameraSession:
             st = "stopped"
         elif m["paused"]:
             st = "paused"
-        elif self.state == "disconnected":
-            st = "disconnected"
+        elif self.state in DOWN_STATES:
+            st = "disconnected"          # the pages' vocabulary; the fine state is in metrics.connection / cameraState
         elif self.state == "processing":
             st = "processing"
         else:
@@ -1114,8 +1148,48 @@ class SessionManager:
         self.marks = MarkStore()
         self.sessions = {}
         self.lock = threading.RLock()
+        # Connection process per camera. Opening a camera can take 20 s (a camera that answers RTSP but sends no
+        # video, a host that times out) and used to happen with self.lock held, so one dead camera delayed every
+        # other camera's stream and module start. Now: exactly one open per camera at a time (concurrent requests
+        # wait for that result), the open itself runs without the lock, and a failed open is remembered with a
+        # back-off so a re-rendering UI cannot start a new 20 s attempt every few seconds (user / autostart starts
+        # still force an attempt).
+        self.opening = {}            # cam_id -> {"event": Event, "session": CameraSession | None, "error": SessionError | None}
+        self.conn = {}               # cam_id -> {"failures", "nextRetryAt", "lastError", "lastAttemptAt", "lastOkAt"}
         self._janitor = threading.Thread(target=self._reap_idle, name="session-janitor", daemon=True)
         self._janitor.start()
+
+    OPEN_BACKOFF = (5.0, 10.0, 20.0, 30.0, 30.0)      # after 1, 2, 3, 4, 5+ consecutive failed opens (viewer-triggered opens)
+
+    def connection_info(self, cam_id):
+        """State of the connection process of one camera for status / metrics:
+        connected / connecting / reconnecting / failed / disconnected (+ attempts, next retry, last error)."""
+        s = self.sessions.get(cam_id)
+        c = self.conn.get(cam_id) or {}
+        opening = cam_id in self.opening
+        if s and s.reader is not None and s.state not in ("stopped", "error"):
+            info = s.reader.connection()
+            # a session that is up but whose stream is lost is "reconnecting" (reader retries), "failed" after 5 tries
+            info["session"] = s.state
+            return info
+        fails = c.get("failures", 0)
+        state = "connecting" if opening else ("failed" if fails >= 3 else ("reconnecting" if fails else "disconnected"))
+        nxt = c.get("nextRetryAt")
+        return {"state": state, "attempts": fails, "consecutiveFailures": fails,
+                "nextRetryInSec": (round(max(0.0, nxt - time.time()), 1) if nxt else None),
+                "sinceSec": (round(time.time() - c["lastAttemptAt"], 1) if c.get("lastAttemptAt") else None),
+                "lastError": c.get("lastError"), "session": s.state if s else None}
+
+    def _note_open_result(self, cam_id, error):
+        c = self.conn.setdefault(cam_id, {"failures": 0, "nextRetryAt": None, "lastError": None, "lastAttemptAt": None, "lastOkAt": None})
+        c["lastAttemptAt"] = time.time()
+        if error is None:
+            c.update(failures=0, nextRetryAt=None, lastError=None, lastOkAt=time.time())
+        else:
+            c["failures"] += 1
+            wait = self.OPEN_BACKOFF[min(len(self.OPEN_BACKOFF), c["failures"]) - 1]
+            c["nextRetryAt"] = time.time() + wait
+            c["lastError"] = error.message if hasattr(error, "message") else str(error)
 
     def _check_camera(self, cam_id):
         cam = self.registry.get(cam_id)
@@ -1148,16 +1222,74 @@ class SessionManager:
         except Exception as e:             # no NPU runtime on this machine
             log.debug("NPU core policy not applied: %s", e)
 
-    def _get_or_open(self, cam_id):
-        s = self.sessions.get(cam_id)
-        if s and s.state not in ("stopped", "error"):
-            return s
-        if s:
-            s.close()
-        cam = self.registry.get(cam_id)
+    def _get_or_open(self, cam_id, force=False):
+        """The live session of a camera, opening it when needed.
+
+        Must be called WITHOUT self.lock held. Only one open runs per camera at any time: a second caller waits
+        for that attempt and gets its result (session or error) instead of starting another connection process.
+        force=False (live-view viewers): while a failed open is in its back-off window the request is refused at
+        once with CAMERA_RECONNECTING instead of opening the camera again. force=True (Start by the user or
+        autostart) always attempts."""
+        with self.lock:
+            s = self.sessions.get(cam_id)
+            if s and s.state not in ("stopped", "error"):
+                return s
+            if s:
+                s.close()
+                self.sessions.pop(cam_id, None)
+            entry = self.opening.get(cam_id)
+            if entry is None:
+                c = self.conn.get(cam_id)
+                if not force and c and c.get("nextRetryAt") and c["nextRetryAt"] > time.time():
+                    wait = c["nextRetryAt"] - time.time()
+                    raise SessionError("CAMERA_RECONNECTING", f"{cam_id}: {c.get('lastError') or 'camera not reachable'} - "
+                                       f"next connection attempt in {wait:.0f} s", 503)
+                entry = self.opening[cam_id] = {"event": threading.Event(), "session": None, "error": None}
+                cam = self.registry.get(cam_id)
+                mine = True
+            else:
+                mine = False
+        if not mine:                                   # another request is opening this camera right now: share its result
+            if not entry["event"].wait(float(config.CONNECT_TIMEOUT_SEC) * 3 + 15):
+                raise SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: the connection attempt is still running", 503)
+            if entry["session"] is not None and entry["session"].state not in ("stopped", "error"):
+                return entry["session"]
+            raise entry["error"] or SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: camera not reachable", 502)
         s = CameraSession(self, cam)
-        s.open(float(cam.get("timeoutSec") or config.CONNECT_TIMEOUT_SEC))
-        self.sessions[cam_id] = s
+        try:
+            s.open(float(cam.get("timeoutSec") or config.CONNECT_TIMEOUT_SEC))     # network I/O: no lock held
+        except SessionError as e:
+            with self.lock:
+                entry["error"] = e
+                self._note_open_result(cam_id, e)
+                self.opening.pop(cam_id, None)
+            entry["event"].set()
+            raise
+        except Exception as e:                                                      # noqa: BLE001 - never leave waiters hanging
+            err = SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: {redact(e)}", 502)
+            with self.lock:
+                entry["error"] = err
+                self._note_open_result(cam_id, err)
+                self.opening.pop(cam_id, None)
+            entry["event"].set()
+            raise err
+        with self.lock:
+            cam_now = self.registry.get(cam_id)
+            if s.state in ("stopped", "error") or not cam_now or cam_now.get("enabled") is False:
+                # closed, deleted or disabled while the open was running: never register an orphan session
+                if s.state not in ("stopped", "error"):
+                    s.close()
+                err = SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: the camera was removed or disabled while connecting", 502)
+                entry["error"] = err
+                self.opening.pop(cam_id, None)
+                entry["event"].set()
+                raise err
+            self.sessions[cam_id] = s
+            s.idle_since = time.time()      # the caller claims it at once (viewer / module); unclaimed, the janitor releases it
+            entry["session"] = s
+            self._note_open_result(cam_id, None)
+            self.opening.pop(cam_id, None)
+        entry["event"].set()
         return s
 
     def start_module(self, cam_id, module_id):
@@ -1169,7 +1301,17 @@ class SessionManager:
                                    f"({', '.join(held)} already running). Stop the modules on one of them first.", 409)
             if not config.MODEL_PATH.is_file():   # fail before touching the camera
                 raise SessionError("MODEL_NOT_FOUND", f"Model file not found: {config.MODEL_PATH.name}", 500)
-            s = self._get_or_open(cam_id)
+        s = self._get_or_open(cam_id, force=True)          # the camera open runs without the lock (see _get_or_open)
+        with self.lock:
+            if s.state in ("stopped", "error") or self.sessions.get(cam_id) is not s:
+                raise SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: the session was closed while starting", 502)
+            held = self._running()
+            if cam_id not in held and len(held) >= config.MAX_AI_CAMERAS:      # re-checked: another camera may have started meanwhile
+                if not s.in_use():
+                    s.close()
+                    self.sessions.pop(cam_id, None)
+                raise SessionError("CAMERA_LIMIT", f"At most {config.MAX_AI_CAMERAS} cameras can run detection at the same time "
+                                   f"({', '.join(held)} already running). Stop the modules on one of them first.", 409)
             try:
                 if module_id == "count":
                     s.ensure_counter()
@@ -1246,28 +1388,35 @@ class SessionManager:
 
     def camera_changed(self, cam_id, source_changed):
         """Camera edited/disabled/deleted in Camera Management."""
+        restart = []
         with self.lock:
             s = self.sessions.get(cam_id)
             if not s:
+                self.conn.pop(cam_id, None)          # a new address gets a fresh connection record
                 return
             cam = self.registry.get(cam_id)
             if not cam or cam.get("enabled") is False or source_changed:
                 modules = dict(s.modules)
                 s.close()
                 self.sessions.pop(cam_id, None)
+                self.conn.pop(cam_id, None)
                 if cam and cam.get("enabled") is not False and modules:
-                    try:   # reconnect with the new source, keep the running modules
-                        for m in modules:
-                            self.start_module(cam_id, m)
-                    except SessionError as e:
-                        log.warning("could not restart %s after edit: %s", cam_id, e.message)
+                    restart = list(modules)
             else:
                 s.cfg_dirty = True
+        for m in restart:                            # reconnect with the new source, keep the running modules (no lock held)
+            try:
+                self.start_module(cam_id, m)
+            except SessionError as e:
+                log.warning("could not restart %s after edit: %s", cam_id, e.message)
 
     def add_viewer(self, cam_id, main=False):
         with self.lock:
             self._check_camera(cam_id)
-            s = self._get_or_open(cam_id)
+        s = self._get_or_open(cam_id)                # viewers respect the back-off of a failing camera (503 CAMERA_RECONNECTING)
+        with self.lock:
+            if s.state in ("stopped", "error"):
+                raise SessionError("CAMERA_UNAVAILABLE", f"{cam_id}: the session was closed while opening", 502)
             if main:
                 s.main_viewers += 1          # raw main stream: no annotated JPEG encoding needed
             else:
@@ -1290,11 +1439,14 @@ class SessionManager:
     def _reap_idle(self):
         while True:
             time.sleep(1.0)
-            with self.lock:
-                for cam_id, s in list(self.sessions.items()):
-                    if s.idle_since and not s.in_use() and time.time() - s.idle_since > config.PREVIEW_IDLE_RELEASE_SEC:
-                        s.close()
-                        self.sessions.pop(cam_id, None)
+            try:
+                with self.lock:
+                    for cam_id, s in list(self.sessions.items()):
+                        if s.idle_since and not s.in_use() and time.time() - s.idle_since > config.PREVIEW_IDLE_RELEASE_SEC:
+                            s.close()
+                            self.sessions.pop(cam_id, None)
+            except Exception:  # noqa: BLE001 - the janitor must keep running, otherwise idle sessions pile up for ever
+                log.exception("session janitor error")
 
     def get(self, cam_id):
         return self.sessions.get(cam_id)
@@ -1305,7 +1457,7 @@ class SessionManager:
             return None
         if s.state in ("processing", "connected"):
             return "online"
-        if s.state == "disconnected":
+        if s.state in DOWN_STATES:
             return "offline"
         if s.state == "error":
             return "error"

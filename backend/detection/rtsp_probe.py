@@ -55,8 +55,9 @@ def _recv_response(sock, timeout):
     return status, headers, body.decode("latin-1", "replace")
 
 
-def _auth_header(www, method, uri, user, pw):
-    """Build Authorization for the first supported challenge (Digest preferred)."""
+def _auth_header(www, method, uri, user, pw, nc=1):
+    """Build Authorization for the first supported challenge (Digest preferred). nc: nonce count of this
+    request when the same challenge is reused for several methods (DESCRIBE, SETUP, PLAY)."""
     for ch in www:
         if ch.lower().startswith("digest"):
             params = dict(re.findall(r'(\w+)="?([^",]*)"?', ch))
@@ -64,7 +65,7 @@ def _auth_header(www, method, uri, user, pw):
             ha1 = hashlib.md5(f"{user}:{realm}:{pw}".encode()).hexdigest()
             ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
             if "auth" in params.get("qop", ""):
-                nc, cnonce = "00000001", hashlib.md5(str(time.time()).encode()).hexdigest()[:16]
+                nc, cnonce = "%08x" % nc, hashlib.md5(str(time.time()).encode()).hexdigest()[:16]
                 resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode()).hexdigest()
                 return (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", uri="{uri}", '
                         f'response="{resp}", qop=auth, nc={nc}, cnonce="{cnonce}"')
@@ -76,8 +77,38 @@ def _auth_header(www, method, uri, user, pw):
     return None
 
 
-def rtsp_describe(source_url, timeout):
-    """Returns (code or None if OK, message, codec)."""
+def _video_control(sdp, base):
+    """Control URL of the first video track of an SDP, or None."""
+    section, ctl = None, None
+    for ln in sdp.splitlines():
+        ln = ln.strip()
+        if ln.startswith("m="):
+            if section == "video" and ctl is not None:
+                break
+            section, ctl = ln[2:].split(" ", 1)[0], None
+        elif ln.startswith("a=control:") and section == "video" and ctl is None:
+            ctl = ln[len("a=control:"):].strip()
+    if section != "video" and ctl is None:
+        return None
+    if ctl is None or ctl == "*":
+        return base
+    if re.match(r"^[a-z]+://", ctl, re.I):
+        return ctl
+    return base + ("" if base.endswith("/") else "/") + ctl
+
+
+def rtsp_describe(source_url, timeout, media_wait=None, stop=None):
+    """RTSP pre-check without OpenCV. Returns (code or None if OK, message, codec).
+
+    media_wait=None: DESCRIBE only (auth / path / reachability).
+    media_wait=N:    additionally SETUP the video track (TCP interleaved), PLAY, and wait up to N s for the
+                     first RTP packet. A camera that accepts the whole handshake but sends no video (frozen
+                     encoder, DVR channel without signal, stream limit reached) is reported after N s instead of
+                     costing OpenCV an open timeout plus a read timeout - and the wait does not hold OpenCV's
+                     process-wide open lock, so other cameras open normally meanwhile. Anything the probe is not
+                     sure about (unexpected SETUP/PLAY status, odd SDP, TLS) is left to the OpenCV open as before.
+    stop:            optional callable; when it returns True during the media wait the probe gives up early
+                     (reader being released) and answers inconclusive."""
     scheme, user, pw, hp, path = split_rtsp(source_url)
     host, port = host_port(hp)
     uri = f"rtsp://{hp}{path or '/'}"
@@ -91,21 +122,30 @@ def rtsp_describe(source_url, timeout):
         sock.close()
         return None, "TLS RTSP - DESCRIBE skipped", None
     try:
-        def describe(cseq, auth=None):
-            req = f"DESCRIBE {uri} RTSP/1.0\r\nCSeq: {cseq}\r\nAccept: application/sdp\r\nUser-Agent: AIVISION-probe\r\n"
-            if auth:
-                req += f"Authorization: {auth}\r\n"
+        challenge = []        # WWW-Authenticate of the camera, reused for SETUP / PLAY
+        nc = [0]
+
+        def send(method, target, cseq, extra="", auth=True):
+            req = f"{method} {target} RTSP/1.0\r\nCSeq: {cseq}\r\nUser-Agent: AIVISION-probe\r\n{extra}"
+            if auth and challenge and user:
+                nc[0] += 1
+                a = _auth_header(challenge, method, target, user, pw or "", nc[0])
+                if a:
+                    req += f"Authorization: {a}\r\n"
             sock.sendall((req + "\r\n").encode("latin-1"))
+
+        def describe(cseq):
+            send("DESCRIBE", uri, cseq, "Accept: application/sdp\r\n")
             return _recv_response(sock, timeout)
 
         status, headers, body = describe(1)
         if status == 401:
             if not user:
                 return "AUTH_FAILED", "The camera requires authentication but no username/password is configured", None
-            auth = _auth_header(headers.get("www-authenticate", []), "DESCRIBE", uri, user, pw or "")
-            if not auth:
+            challenge[:] = headers.get("www-authenticate", [])
+            if not _auth_header(challenge, "DESCRIBE", uri, user, pw or ""):
                 return None, "unknown auth scheme - continuing with decode test", None
-            status, headers, body = describe(2, auth)
+            status, headers, body = describe(2)
             if status == 401:
                 return "AUTH_FAILED", "The camera rejected the username or password (401)", None
         if status in (404, 454):
@@ -118,7 +158,62 @@ def rtsp_describe(source_url, timeout):
         m = re.search(r"a=rtpmap:\d+\s+([A-Za-z0-9-]+)/", body)
         if m:
             codec = m.group(1).upper()
-        return None, "DESCRIBE OK", codec
+        if not media_wait:
+            return None, "DESCRIBE OK", codec
+        # ---- media check: SETUP (TCP interleaved) + PLAY + first RTP packet
+        base = (headers.get("content-base") or headers.get("content-location") or [uri])[0]
+        track = _video_control(body, base)
+        if not track:
+            return None, "DESCRIBE OK (no video track in SDP - continuing with decode test)", codec
+        send("SETUP", track, 3, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+        status, headers, _ = _recv_response(sock, timeout)
+        sess = (headers.get("session") or [""])[0].split(";")[0].strip()
+        if status != 200 or not sess:
+            return None, f"DESCRIBE OK (SETUP answered {status} - continuing with decode test)", codec
+        send("PLAY", base, 4, f"Session: {sess}\r\nRange: npt=0.000-\r\n")
+        # the PLAY reply and the first interleaved packet ('$') can arrive in any order / in one segment
+        sock.settimeout(0.5)
+        play_sent = time.time()
+        buf, play_status, deadline = b"", None, time.time() + float(media_wait)
+        while True:
+            if play_status is None and b"\r\n\r\n" in buf and buf.lstrip().startswith(b"RTSP/"):
+                head, _, rest = buf.partition(b"\r\n\r\n")
+                mm = re.match(rb"RTSP/\d\.\d\s+(\d{3})", head.strip())
+                play_status = int(mm.group(1)) if mm else 0
+                if play_status != 200:
+                    return None, f"DESCRIBE OK (PLAY answered {play_status} - continuing with decode test)", codec
+                buf = rest
+                sock.settimeout(0.5)
+            if play_status == 200 and b"$" in buf:
+                try:
+                    send("TEARDOWN", base, 5, f"Session: {sess}\r\n")
+                except OSError:
+                    pass
+                return None, "DESCRIBE/PLAY OK - video data received", codec
+            if buf.startswith(b"$") and play_status is None:      # media before the PLAY reply: good enough
+                return None, "DESCRIBE/PLAY OK - video data received", codec
+            if time.time() >= deadline:
+                try:
+                    send("TEARDOWN", base, 5, f"Session: {sess}\r\n")
+                except OSError:
+                    pass
+                return ("STREAM_UNAVAILABLE", f"The camera accepted the RTSP session but sent no video within {float(media_wait):.0f} s "
+                        f"(DESCRIBE/SETUP/PLAY ok, no RTP data) - encoder stopped or channel without signal", codec)
+            if stop is not None and stop():
+                return None, "probe stopped", codec
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                if play_status is None and time.time() - play_sent > timeout:
+                    return None, "DESCRIBE OK (no PLAY reply - continuing with decode test)", codec
+                continue
+            if not chunk:
+                if play_status == 200:
+                    return "STREAM_UNAVAILABLE", "The camera closed the RTSP session right after PLAY (no video sent)", codec
+                return None, "DESCRIBE OK (connection closed during PLAY - continuing with decode test)", codec
+            buf += chunk
+            if len(buf) > 1 << 20:
+                buf = buf[-65536:]
     except socket.timeout:
         return "TIMEOUT", "The camera accepted the connection but did not answer RTSP DESCRIBE", None
     except OSError as e:
