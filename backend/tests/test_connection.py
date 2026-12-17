@@ -19,8 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT.parent))
 _tmp = tempfile.mkdtemp(prefix="aiv-conn-test-")
-os.environ.setdefault("AIV_DATA_DIR", _tmp)
-os.environ.setdefault("AIV_SNAPSHOT_DIR", os.path.join(_tmp, "snapshots"))
+# always a throw-away folder: ManagerOpenTests empties the camera registry, so these tests must never see the
+# real data folder (an exported AIV_DATA_DIR would otherwise win over a setdefault)
+os.environ["AIV_DATA_DIR"] = _tmp
+os.environ["AIV_SNAPSHOT_DIR"] = os.path.join(_tmp, "snapshots")
 
 import backend  # noqa: E402,F401
 from backend import config  # noqa: E402
@@ -105,6 +107,8 @@ class ManagerOpenTests(unittest.TestCase):
         self.old_cls = S.CameraSession
         S.CameraSession = FakeSession
         FakeSession.delay, FakeSession.fail, FakeSession.opens, FakeSession.lock_held = 0.0, None, [], []
+        if not Path(config.DATA_DIR).resolve().is_relative_to(Path(_tmp).resolve()):   # never empty a real registry
+            self.fail(f"refusing to run: data folder {config.DATA_DIR} is not the test's temporary folder")
         self.reg = CameraRegistry()
         for c in list(self.reg.list()):
             self.reg.delete(c["id"])
