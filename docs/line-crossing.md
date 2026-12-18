@@ -2,7 +2,7 @@
 
 Two modules on the common backend (one per-camera session, one shared tracked COCO pass, one worker thread):
 
-* **Two-Wheeler Helmet (Line)** `twhelmet` - motorcycles / scooters (bicycles optional) are tracked; riders (driver and pillion) are associated by geometry; when the two-wheeler crosses the line its riders are judged. Events: `twhelmet_compliant`, `twhelmet_missing`, `twhelmet_unverified` (no alert by default). Pedestrians, cars and unrelated people never trigger it.
+* **Two-Wheeler Helmet (Line)** `twhelmet` - motorcycles / scooters (bicycles optional) are tracked; riders (driver and pillion) are associated by geometry; each two-wheeler is judged on the frames of its approach and decided at the line (see *Helmet decision* below). Events: `twhelmet_compliant`, `twhelmet_missing`, `twhelmet_unverified`, `twhelmet_vehicle_only` (no alert for the last two by default). Snapshot and live picture: GREEN zone = helmet (compliant), RED zone = helmet missing (violation). Pedestrians, cars and unrelated people never trigger it.
 * **Person Line Crossing & Counting** `pcross` - tracked people counted once per crossing, IN and OUT; riders of two-wheelers are excluded by default. Events `line_cross_in` / `line_cross_out`; live counts, last 1 / 5 / 60 minute windows, recent crossings.
 
 ## Line
@@ -15,7 +15,7 @@ Reference point bottom-centre; a dead band (5 % of the box height) around the li
 Newest frame wins (one slot): at most the camera's dynamic AI rate (see *Cameras and frame rate* below) is taken, a waiting frame is replaced by a newer one, a frame older than 1 s is dropped; all counted. Each event stores the frame id and capture time of the frame that showed the crossing; the snapshot is that frame (annotated), the clean frame is its original. The helmet judge runs on its own thread, so counting keeps its rate. The status shows measured inference fps, inference / latency (avg, p95), frames processed / dropped, and tracker statistics (tracks started / ended / too short, id hand-overs, duplicates suppressed).
 
 ## Limits
-* `backend/models/twhelmet/rider_helmet.pt` (YOLOv8n fine-tuned on two public rider-photo sets, `in_v2`; classes bike, helmet, no-helmet, number-plate; earlier weights kept as `rider_helmet_v1.pt` and `rider_helmet_v0.pt`) is the helmet model of this module; it also reports whether a number plate is visible at the crossing. Its accuracy on your cameras is unmeasured. Without that file the stock PPE detector is used, which is not validated on motorcycle helmets: see `backend/models/twhelmet/README.md`. Unsure = "Helmet unverified", no compliant / missing alert. Use `backend/tools/eval_twhelmet.py` on your own labelled photos, or supply `rider_helmet.pt`.
+* `backend/models/twhelmet/rider_helmet.pt` (YOLOv8n fine-tuned on two public rider-photo sets, `in_v2`; classes bike, helmet, no-helmet, number-plate; earlier weights kept as `rider_helmet_v1.pt` and `rider_helmet_v0.pt`) is the helmet model of this module; it also reports whether a number plate is visible at the crossing. Measured on the gate camera only as far as *Helmet decision* below says. Without that file the module still counts two-wheelers but every crossing is "Helmet unverified" (the stock PPE detector, trained on construction helmets, is no longer used as a stand-in). Unsure = "Helmet unverified", no compliant / missing alert. Use `backend/tools/eval_twhelmet.py` on your own labelled photos.
 * Crossing tests use scripted tracks and real photos moved across a canvas (simulated motion); no real traffic or crowd footage was available, so counting accuracy in the field is not claimed.
 * Measured on a 2-CPU container with PyTorch (not the RK3588 NPU): about 7.6 analysed fps with both modules, ~5 % frames replaced. The dynamic rate was checked with two simulated RTSP cameras on that container (rate 30 -> 15 -> 30 as a camera joined and left; analysed fps stayed compute-bound at about 7-10); how much a second camera really costs on the RK3588 is not measured.
 
@@ -52,15 +52,43 @@ the Tracking row shows how many such passes happened ("passed beyond a line end"
 
 Since 2026-11-04 the backend starts the two-wheeler helmet module on every enabled camera when it boots (`AIV_AUTOSTART_MODULES`, default `twhelmet`, `none` to turn off; see `backend/services/autostart.py`). Draw the line once; after that nobody has to click Start after a reboot or a service restart. Stop in the UI stops it until the next restart.
 
-## Verdict after the line (`verdictGraceSec`, two-wheeler helmet module, 2026-11-19)
+## Helmet decision (two-wheeler helmet module, rework 2026-12-18)
 
-The crossing is detected at the line; the helmet verdict no longer has to be. A crossing that is **unverified at the line**
-(head too small, hidden, conflicting votes) is held for `verdictGraceSec` seconds (default 1.5, 0 = decide at the line as
-before) while the same two-wheeler keeps being judged wherever it goes next - on CAM-02 the sharp part of the picture is
-after the gate line, not before it. The held crossing is re-checked while the two-wheeler is visible and reported as soon
-as the votes allow a verdict, at the deadline, or when the track is lost; a stalled stream or a stopped camera decides every
-held crossing after one grace window, so nothing hangs. The event keeps the crossing's own time, frame id and snapshot
-frame; `decidedAfterSec` says how long after the crossing it was decided and `why` ends with "(decided x.x s after the
-crossing)". A crossing confirmed at the line is reported at once, unchanged. Module status: `grace.waiting / decided /
-expired` (held now / later confirmed / still unverified at the deadline). Nothing is ever changed from unverified to
-"no helmet" by waiting: the bare-head evidence rules are the same, there is only more time to collect it.
+Replaces the per-person crop, the vote counts (`helmetMinConf`, `noHelmetMinConf`, `minMissingVotes`, `minHelmetVotes`) and the
+wait after the line (`verdictGraceSec`); those settings are dropped from saved camera configs automatically.
+
+* **One view per two-wheeler and frame** (`judge.make_view`): the *rider zone* = the two-wheeler's box joined with every person
+  linked to it (nobody linked: the bike box stretched upward), widened by 60 % of its width on each side. One pass of the rider
+  model sees every rider, each head and the number plate (the separate plate pass is gone). Of four crops measured on the
+  17-12-2026 crossings this one decided the most riders and never the wrong class.
+* **Which heads count** (`judge.evidence`): centre over the rider zone and above the middle of the bike; not inside the head area
+  of a person who is on another bike (or, once the bike's own rider is known, a person standing by); at least `minHeadPx`;
+  at least `headMinConf` (0.35); not *ambiguous* (helmet and no-helmet scores within 0.15).
+* **Duplicate track ids**: the detector sometimes boxes one bike twice (bike alone / bike with rider) and the tracker keeps both
+  ids. Boxes of one frame with IoU >= 0.45 (or one >= 80 % inside the other and at least 30 % of its size) are one
+  two-wheeler: one shared evidence, and a crossing by the second id within `max(1 s, dedupeSec)` is not a second crossing
+  (`decision.duplicateTracks`).
+* **Before the line**: from where the two-wheeler is tall enough (3 x `minHeadPx`) and within 4 bike heights of the line, a view
+  is cut every `judgeEvery` frame (at most `maxJudgePerFrame` per frame, nearest the line first). Each two-wheeler keeps its 4 best
+  views (rider-zone height x sharpness); the judge thread judges the best one when free and the verdict is decided again after
+  every judged frame - usually it is ready before the line. A two-wheeler whose last 4 judged frames agree clearly (>= 0.6)
+  gets no more views (measured on a simulated approach: 6-8 inferences instead of 18-19, same verdicts).
+* **Weighing** (`judge.decide`): heads are followed from frame to frame by their place on the bike, so rider and pillion are
+  weighed separately. A rider is decided when the summed confidence of one answer reaches `decideMinScore` (0.5: one clear frame
+  or two weaker ones) and holds 70 % of that rider's evidence; a head seen in only one of several frames (a passer-by) does not
+  decide. MISSING when any rider is MISSING, HELMET when every deciding rider is HELMET and none contradicts itself.
+* **At the line** nothing waits for frames after it. Decided already: reported at once, no inference. Not decided: the 2 best
+  views still waiting are judged, then - only if still undecided - the crossing frame with the model's test-time augmentation
+  (the crop also at 0.83 / 0.67 scale and mirrored, ~1.5x the time). The event carries `framesJudged`, `riders` (per rider:
+  frames, summed and best helmet / no-helmet confidence, head size), `ridersLinked`, `zone`, `plate`.
+* **Vehicle only** is the exception: every judged frame (at least `minNoRiderVotes`) found no head at all, no person was ever
+  linked to it or close to it, it is at least 4 x `minHeadPx` tall and it moves slower than `vehicleOnlyMaxSpeed` (0.3 bike
+  lengths / s over its last second). A two-wheeler that rides over the line has a rider, seen or not.
+* **Status**: `decision.readyBeforeLine / judgedAtLine / duplicateTracks`.
+
+Measured on the 17-12-2026 gate snapshots (34 events; one frame per crossing - the snapshots hold only the crossing frame, so
+the replay sees no approach frames; same detector weights in PyTorch, not RKNN): the module as it ran decided 16 of 34 (15 of
+15 checkable right), left 15 unverified (44 %) and called 3 two-wheelers with a rider "vehicle only". The new code on the same
+crossing frames: 33 crossings (one duplicate id merged), 32 with a frame, 24 decided, all right; 8 unverified (25 %: black
+full-face helmets and covered or rear-view heads the model does not detect, a rider behind plants, two blurred riders); no
+"vehicle only". Live, the approach frames come on top of the crossing frame.

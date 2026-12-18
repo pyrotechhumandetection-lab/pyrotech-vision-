@@ -15,7 +15,7 @@
       sub: 'Draw a line on the live picture · people tracked and counted once per crossing, IN and OUT · live counts, timestamps and per-camera statistics',
       classes: [] }
   };
-  const VERDICT = { HELMET: ['badge-success', 'Helmet'], MISSING: ['badge-danger', 'No helmet'], UNCERTAIN: ['badge-warning', 'Not verified'] };
+  const VERDICT = { HELMET: ['badge-success', 'Helmet'], MISSING: ['badge-danger', 'No helmet'], UNCERTAIN: ['badge-warning', 'Not verified'], NO_RIDER: ['badge-muted', 'Vehicle only'] };
   const ALERT_TEXT = { 'Person IN': 'Every person counted IN', 'Person OUT': 'Every person counted OUT' };
 
   let draft = null, drawMode = false, unfit = null, ctx = null;
@@ -54,13 +54,15 @@
         '<div class="table-wrap mt-12"><table class="table ppe-table"><thead><tr><th>Window</th><th>IN</th><th>OUT</th></tr></thead><tbody>' +
         [['Last minute', w.last1Min], ['Last 5 minutes', w.last5Min], ['Last 60 minutes', w.last60Min], ['Since start', c.counts]].map(function (r) { return '<tr><td>' + r[0] + '</td><td>' + (r[1] ? r[1].in : '—') + '</td><td>' + (r[1] ? r[1].out : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
     } else {
-      const j = c.judge || {};
+      const j = c.judge || {}, dc = c.decision || {};
       body = '<div class="ppe-tiles">' + tile('Helmet compliant', c.counts.compliant, 'ok') + tile('Helmet missing', c.counts.missing, 'bad') + tile('Vehicle only (no rider)', c.counts.vehicleOnly || 0) + tile('Not verified', c.counts.unverified, 'warn') + tile('Two-wheelers crossed', c.crossings) + '</div>' +
         (c.dataset && c.dataset.enabled ? '<div class="notice notice-info mt-12">' + icon('info', 16) + '<div><b>Dataset capture on:</b> ' + esc(String(c.dataset.frames)) + ' frames from ' + esc(String(c.dataset.tracks)) + ' two-wheelers saved' + (c.dataset.errors ? ', ' + esc(String(c.dataset.errors)) + ' failed' : '') + (c.dataset.dir ? ' → <code>' + esc(c.dataset.dir) + '</code>' : '') + '</div></div>' : '') +
         (j.paused ? '<div class="notice notice-warning mt-12">' + icon('info', 16) + '<div><b>Helmet check paused on the backend:</b> ' + esc(j.paused) + '. Two-wheelers are still tracked and counted; every crossing is recorded as “not verified”. Start the backend with AIV_TWHELMET_COLLECT=0 to resume helmet checking.</div></div>' : '') +
         '<div class="notice ' + (j.custom ? 'notice-info' : 'notice-warning') + ' mt-12">' + icon('info', 16) + '<div><b>Helmet judge: ' + esc(j.model || 'not available') + '.</b> ' +
-        (j.custom ? 'A rider-helmet model supplied by you is in use. Its accuracy has not been measured by this software — evaluate it on your own labelled footage (backend/tools/eval_twhelmet.py).'
-          : 'The stock PPE detector was trained on construction helmets and is <b>not validated on motorcycle helmets</b>. It answers “helmet” or “no helmet” only on strong evidence over several frames; anything else is “not verified” and raises no compliant / missing alert.') + '</div></div>';
+        (j.custom ? 'Each two-wheeler is judged on the frames of its approach (rider zone: the bike and everybody on it) and decided at the line — green zone = helmet, red zone = no helmet. Accuracy depends on your camera: evaluate it on your own labelled footage (backend/tools/eval_twhelmet.py).'
+          : 'No rider-helmet model is loaded (backend/models/twhelmet/rider_helmet.pt): two-wheelers are counted, every crossing is “not verified” and raises no compliant / missing alert.') + '</div></div>' +
+        (c.crossings ? '<p class="dim" style="font-size:11.5px;margin-top:6px">Verdict ready before the line: ' + esc(dc.readyBeforeLine || 0) + ' · judged at the line: ' + esc(dc.judgedAtLine || 0) +
+          (dc.duplicateTracks ? ' · ' + esc(dc.duplicateTracks) + ' second track id(s) of a bike that had just crossed (counted once)' : '') + '</p>' : '');
     }
     const rec = c.recent || [];
     body += '<h3 class="hc-sub-h" style="margin-top:14px">Recent crossings</h3>' + (rec.length
@@ -227,14 +229,12 @@
         fld('Must have moved (bike lengths)', 'captureMinTravel', num('captureMinTravel', c.captureMinTravel == null ? d.captureMinTravel : c.captureMinTravel, 0, 10, 0.1), 'Parked bikes are skipped until they move this far. 0 = keep parked bikes too.') + '</div></div>';
       h += chk('everyFrame', c.everyFrame !== false, 'Analyse every camera frame (best for fast two-wheelers)', 'the AI looks at as many frames as it can instead of keeping to the shared AI rate, so a fast bike is followed over more frames. A live picture cannot be slowed down; this gives the same benefit. Limited by how fast the AI runs (see Inference rate in Detection Status).') +
         chk('includeBicycles', !!c.includeBicycles, 'Also check bicycles', 'off = motorcycles / scooters only') +
-        '<div class="dl-sub"><b>Helmet judge</b><div class="form-grid mt-8">' +
-        fld('Helmet needs confidence ≥', 'helmetMinConf', num('helmetMinConf', c.helmetMinConf, 0.25, 0.99, 0.01), 'Default ' + esc(d.helmetMinConf) + '.') +
-        fld('No-helmet needs confidence ≥', 'noHelmetMinConf', num('noHelmetMinConf', c.noHelmetMinConf, 0.25, 0.99, 0.01), 'Default ' + esc(d.noHelmetMinConf) + '. Needed in two views of the head.') +
-        fld('Frames that must say “no helmet”', 'minMissingVotes', num('minMissingVotes', c.minMissingVotes, 1, 8, 1), 'Of the last 8 judged frames of that rider, with none saying helmet.') +
-        fld('Frames that must say “helmet”', 'minHelmetVotes', num('minHelmetVotes', c.minHelmetVotes, 1, 8, 1), '') +
+        '<div class="dl-sub"><b>Helmet decision</b><div class="form-grid mt-8">' +
+        fld('A head counts from confidence', 'headMinConf', num('headMinConf', c.headMinConf == null ? d.headMinConf : c.headMinConf, 0.25, 0.9, 0.01), 'Default ' + esc(d.headMinConf) + '. Weaker head detections are not evidence.') +
+        fld('Evidence needed to decide', 'decideMinScore', num('decideMinScore', c.decideMinScore == null ? d.decideMinScore : c.decideMinScore, 0.25, 3, 0.05), 'Default ' + esc(d.decideMinScore) + '. Summed head confidence over the frames judged before the line: one clear frame or two weaker ones. Higher = fewer answers, fewer mistakes; the answer must also hold 70 % of that rider’s evidence.') +
         fld('Smallest head that can be judged (px)', 'minHeadPx', num('minHeadPx', c.minHeadPx == null ? d.minHeadPx : c.minHeadPx, 8, 200, 1), 'Default ' + esc(d.minHeadPx) + '. A smaller head never confirms helmet or no helmet: seen from behind, dark hair and a dark helmet look the same. Move the line nearer the camera rather than lowering this.') +
-        fld('Wait after the crossing for a verdict (s)', 'verdictGraceSec', num('verdictGraceSec', c.verdictGraceSec == null ? d.verdictGraceSec : c.verdictGraceSec, 0, 10, 0.1), 'Default ' + esc(d.verdictGraceSec) + '. A crossing that is not verified at the line is held this long while the rider keeps being judged beyond it (the picture is often sharper there); the event keeps the crossing time. 0 = decide at the line.') +
-        fld('Frames with no rider at all → “Vehicle only”', 'minNoRiderVotes', num('minNoRiderVotes', c.minNoRiderVotes == null ? d.minNoRiderVotes : c.minNoRiderVotes, 1, 8, 1), 'Two-wheeler with no person linked and no head found by the rider model in every judged frame. One frame with a head keeps it “not verified”.') + '</div></div>';
+        fld('Frames with no rider at all → “Vehicle only”', 'minNoRiderVotes', num('minNoRiderVotes', c.minNoRiderVotes == null ? d.minNoRiderVotes : c.minNoRiderVotes, 1, 8, 1), 'Every judged frame must find no head and no person on or next to the two-wheeler. One frame with a head or a person keeps it “not verified”.') +
+        fld('“Vehicle only” only below (bike lengths / s)', 'vehicleOnlyMaxSpeed', num('vehicleOnlyMaxSpeed', c.vehicleOnlyMaxSpeed == null ? d.vehicleOnlyMaxSpeed : c.vehicleOnlyMaxSpeed, 0, 5, 0.05), 'Default ' + esc(d.vehicleOnlyMaxSpeed) + '. A two-wheeler that rides over the line has a rider, seen or not: “vehicle only” is kept for a parked bike nudged over the line.') + '</div></div>';
     }
     h += '<div class="field"><label for="lc-snapmode">Snapshot of each crossing</label>' + sel('snapmode', [['crossing', 'Save the frame of the crossing'], ['off', 'No snapshot (still counted)']], sn.mode || 'crossing') + '</div>' +
       '<div class="dl-sub"><div class="row" style="justify-content:space-between"><b>Alert generation</b>' + ui.switchHtml('dl-alert-on', !!al.enabled, 'Generate alerts', { cls: 'blue' }) + '</div>' +
@@ -262,9 +262,8 @@
     if (modId === 'pcross') out.excludeRiders = q('excludeRiders').checked;
     if (modId === 'twhelmet') {
       out.includeBicycles = q('includeBicycles').checked; out.everyFrame = q('everyFrame').checked;
-      out.helmetMinConf = f('helmetMinConf'); out.noHelmetMinConf = f('noHelmetMinConf');
-      out.minMissingVotes = parseInt(q('minMissingVotes').value, 10); out.minHelmetVotes = parseInt(q('minHelmetVotes').value, 10);
-      out.minNoRiderVotes = parseInt(q('minNoRiderVotes').value, 10); out.minHeadPx = parseInt(q('minHeadPx').value, 10); out.verdictGraceSec = f('verdictGraceSec');
+      out.headMinConf = f('headMinConf'); out.decideMinScore = f('decideMinScore'); out.vehicleOnlyMaxSpeed = f('vehicleOnlyMaxSpeed');
+      out.minNoRiderVotes = parseInt(q('minNoRiderVotes').value, 10); out.minHeadPx = parseInt(q('minHeadPx').value, 10);
       out.captureDataset = q('captureDataset').checked; out.capturePerTrack = parseInt(q('capturePerTrack').value, 10);
       out.captureEveryFrames = parseInt(q('captureEveryFrames').value, 10); out.captureMinHeight = f('captureMinHeight'); out.captureMinTravel = f('captureMinTravel');
       out.alert.compliantSeverity = q('compliantSeverity').value;

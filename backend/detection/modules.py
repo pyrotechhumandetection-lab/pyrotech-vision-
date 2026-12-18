@@ -183,8 +183,12 @@ DEFAULTS["pcross"] = dict(copy.deepcopy(_CROSS_COMMON), excludeRiders=True, conf
                           alert={"enabled": False, "labels": ["Person IN", "Person OUT"], "severity": "low", "cooldownSec": 0})
 DEFAULTS["twhelmet"] = dict(copy.deepcopy(_CROSS_COMMON), confidence=0.25, minTrackFrames=2, minBoxFrac=0.03, includeBicycles=False,
                             zoneAroundLine=True,       # measured 2026-11-02 on a recording: 5x the crossings found at the far end of the road, detector cost unchanged
-                            helmetMinConf=0.6, noHelmetMinConf=0.6, minMissingVotes=3, minHelmetVotes=2, minNoRiderVotes=3, vehicleOnlyMaxTravel=1.5, minHeadPx=28, detectPlate=True, plateMinConf=0.35,
-                            verdictGraceSec=1.5,       # unverified at the line: keep judging the rider for this long after the crossing before reporting (0 = decide at the line)
+                            # helmet decision (2026-12-18): one rider-zone view per two-wheeler and frame, decided at the line from the
+                            # frames of the approach (backend/detection/crossing/judge.py). New names on purpose: settings saved with the
+                            # old vote rules (helmetMinConf, minMissingVotes, verdictGraceSec ...) are dropped by _legacy, not reused.
+                            headMinConf=0.35,          # weakest head detection that counts as evidence
+                            decideMinScore=0.5,        # summed head confidence the answer needs over the judged frames (one clear frame, or two weaker ones)
+                            minNoRiderVotes=3, vehicleOnlyMaxSpeed=0.3, minHeadPx=28, detectPlate=True, plateMinConf=0.35,
                             judgeEvery=1, maxJudgePerFrame=2, everyFrame=True,
                             captureDataset=True,       # since in_v3 (2026-11-04): keep saving frames for the next training round (~300 KB each, see pack_dataset.sh)
                             capturePerTrack=4, captureEveryFrames=5, captureMinHeight=60, captureMinTravel=0.5,
@@ -491,18 +495,15 @@ def _validate_cross(module_id, cfg):
     _num(errs, "minBoxFrac", cfg.get("minBoxFrac"), 0.005, 0.5)
     _num(errs, "zoneMargin", cfg.get("zoneMargin"), 0.05, 1.0)
     if module_id == "twhelmet":
-        _num(errs, "helmetMinConf", cfg.get("helmetMinConf"), 0.25, 0.99)
-        _num(errs, "noHelmetMinConf", cfg.get("noHelmetMinConf"), 0.25, 0.99)
-        _num(errs, "minMissingVotes", cfg.get("minMissingVotes"), 1, 8, True)
+        _num(errs, "headMinConf", cfg.get("headMinConf"), 0.25, 0.9)
+        _num(errs, "decideMinScore", cfg.get("decideMinScore"), 0.25, 3.0)
         _num(errs, "minNoRiderVotes", cfg.get("minNoRiderVotes"), 1, 8, True)
-        _num(errs, "vehicleOnlyMaxTravel", cfg.get("vehicleOnlyMaxTravel"), 0.0, 50.0)
+        _num(errs, "vehicleOnlyMaxSpeed", cfg.get("vehicleOnlyMaxSpeed"), 0.0, 5.0)
         _num(errs, "minHeadPx", cfg.get("minHeadPx"), 8, 200, True)
-        _num(errs, "verdictGraceSec", cfg.get("verdictGraceSec"), 0, 10)
         _num(errs, "capturePerTrack", cfg.get("capturePerTrack"), 1, 20, True)
         _num(errs, "captureEveryFrames", cfg.get("captureEveryFrames"), 1, 100, True)
         _num(errs, "captureMinHeight", cfg.get("captureMinHeight"), 20, 1000)
         _num(errs, "captureMinTravel", cfg.get("captureMinTravel"), 0, 10)
-        _num(errs, "minHelmetVotes", cfg.get("minHelmetVotes"), 1, 8, True)
         _num(errs, "judgeEvery", cfg.get("judgeEvery"), 1, 10, True)
         _num(errs, "maxJudgePerFrame", cfg.get("maxJudgePerFrame"), 1, 6, True)
     alert = cfg.get("alert") or {}

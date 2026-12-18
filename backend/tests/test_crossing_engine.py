@@ -99,6 +99,44 @@ def run(eng, frames, t0=1000.0, dt=0.1, sleep=0.0):
             time.sleep(sleep)
 
 
+def evid(verdict, conf=0.8, heads=None, reason="scripted", **kw):
+    """Evidence of one judged frame as judge.judge_view returns it (scripted)."""
+    if heads is None:
+        heads = [head(verdict, conf)] if verdict in (jd.HELMET, jd.MISSING) else []
+    out = {"verdict": verdict, "reason": reason, "heads": heads, "plate": None, "tiny": 0, "weak": 0, "ambiguous": 0, "foreign": 0,
+           "seen": len(heads), "near": False, "bike": [0, 0, 100, 100], "zone": [0, 0, 100, 100], "quality": 1.0, "augmented": False}
+    out.update(kw)
+    return out
+
+
+def head(verdict, conf, rel=(0.2, -0.3), px=60):
+    return {"verdict": verdict, "conf": conf, "helmetConf": conf if verdict == jd.HELMET else 0.0,
+            "noHelmetConf": conf if verdict == jd.MISSING else 0.0, "box": [0, 0, px, px], "px": px, "rel": rel}
+
+
+class FakeJudge:
+    """Stands in for judge.judge_view: `answer(view, augment)` -> evidence; every call is recorded."""
+
+    def __init__(self, answer, delay=0.0):
+        self.answer, self.delay, self.calls = answer, delay, []
+        self.lock = threading.Lock()
+
+    def __call__(self, view, augment=False, **kw):
+        if self.delay:
+            time.sleep(self.delay)
+        with self.lock:
+            self.calls.append((view.get("fid"), bool(augment)))
+        return dict(self.answer(view, augment), fid=view.get("fid"), t=view.get("t"), bike=view["bike"], zone=view["zone"])
+
+
+def patch_judge(test, fake):
+    orig = jd.judge_view
+    jd.judge_view = fake
+    test.addCleanup(lambda: setattr(jd, "judge_view", orig))
+    jd._STATE["tried"] = True                       # status() must not load the real model here
+    return fake
+
+
 class ConfigTests(unittest.TestCase):
     def test_defaults_valid_and_line_checked(self):
         for m in ("twhelmet", "pcross"):
@@ -140,66 +178,118 @@ class AssociationTests(unittest.TestCase):
 
 
 class JudgeRuleTests(unittest.TestCase):
-    def test_votes(self):
-        self.assertEqual(jd.decide([jd.MISSING]), jd.UNCERTAIN)
-        self.assertEqual(jd.decide([jd.MISSING] * 3), jd.MISSING)
-        self.assertEqual(jd.decide([jd.MISSING] * 5 + [jd.HELMET]), jd.UNCERTAIN)      # one helmet vote blocks MISSING
-        self.assertEqual(jd.decide([jd.HELMET] * 2), jd.HELMET)
-        self.assertEqual(jd.decide([jd.HELMET, jd.MISSING, jd.MISSING]), jd.UNCERTAIN)
+    """decide(): the frames of one two-wheeler weighed, each rider on its own (rework 2026-12-18)."""
 
-    def test_two_views_needed_for_missing(self):
-        # the stock PPE detector rules; a rider_helmet.pt in backend/models/twhelmet must not change this test
-        saved = jd._STATE["custom"]
-        jd._STATE["custom"] = False
-        self.addCleanup(lambda: jd._STATE.__setitem__("custom", saved))
-        top = np.zeros((200, 120, 3), np.uint8)
-        no_helm = lambda crop: (0.0, 0.8)
-        two_views = lambda crop: [[10, 10, 90, 100, 0.9]]
-        self.assertEqual(jd.judge_crop(top, classify=no_helm, heads=two_views)["verdict"], jd.MISSING)
-        self.assertEqual(jd.judge_crop(top, classify=no_helm, heads=lambda c: [])["verdict"], jd.UNCERTAIN)    # one view only
-        self.assertEqual(jd.judge_crop(top, classify=lambda c: (0.8, 0.0), heads=two_views)["verdict"], jd.HELMET)
-        self.assertEqual(jd.judge_crop(top, classify=lambda c: (0.3, 0.3), heads=two_views)["verdict"], jd.UNCERTAIN)
-        mixed = iter([(0.0, 0.8), (0.7, 0.0)])
-        self.assertEqual(jd.judge_crop(top, classify=lambda c: next(mixed), heads=two_views)["verdict"], jd.UNCERTAIN)  # views disagree
+    def test_one_clear_frame_decides_a_weak_one_does_not(self):
+        self.assertEqual(jd.decide([evid(jd.HELMET, 0.72)])[0], jd.HELMET)
+        self.assertEqual(jd.decide([evid(jd.MISSING, 0.64)])[0], jd.MISSING)
+        v, why = jd.decide([evid(jd.HELMET, 0.44)])                       # below decideMinScore 0.5 on its own
+        self.assertEqual(v, jd.UNCERTAIN)
+        self.assertIn("too weak", why)
+        self.assertEqual(jd.decide([evid(jd.HELMET, 0.44)], min_score=0.4)[0], jd.HELMET)
 
-    def test_custom_model_one_clear_view_is_enough(self):
-        saved = jd._STATE["custom"]
-        jd._STATE["custom"] = True
-        self.addCleanup(lambda: jd._STATE.__setitem__("custom", saved))
-        top = np.zeros((200, 120, 3), np.uint8)
-        self.assertEqual(jd.judge_crop(top, classify=lambda c: (0.0, 0.8), heads=lambda c: [])["verdict"], jd.MISSING)
-        self.assertEqual(jd.judge_crop(top, classify=lambda c: (0.8, 0.0), heads=lambda c: [])["verdict"], jd.HELMET)
+    def test_weak_frames_add_up(self):
+        self.assertEqual(jd.decide([evid(jd.MISSING, 0.4), evid(jd.MISSING, 0.38)])[0], jd.MISSING)
+        self.assertEqual(jd.decide([evid(jd.HELMET, 0.4), evid(jd.UNCERTAIN, reason="head not visible")])[0], jd.UNCERTAIN)
 
-    def test_plate_only_reported_when_the_model_can_see_plates(self):
-        frame = np.zeros((300, 400, 3), np.uint8)
-        st = dict(jd._STATE)
-        self.addCleanup(lambda: (jd._STATE.clear(), jd._STATE.update(st)))
-        jd._STATE.update(tried=True, model=None, custom=False, names={})
-        self.assertIsNone(jd.find_plate(frame, [50, 50, 200, 250]))            # stock detector: unknown, not "no plate"
+    def test_majority_with_agreement_or_conflict(self):
+        self.assertEqual(jd.decide([evid(jd.HELMET, 0.7)] * 3 + [evid(jd.MISSING, 0.5)])[0], jd.HELMET)       # 2.1 of 2.6 = 81 %
+        v, why = jd.decide([evid(jd.HELMET, 0.6), evid(jd.MISSING, 0.6)])
+        self.assertEqual((v, why), (jd.UNCERTAIN, "views of the head disagree"))
 
-        class Box:
-            def __init__(s, c, conf, xyxy): s.cls, s.conf, s.xyxy = c, conf, [np.array(xyxy)]
+    def test_pillion_without_helmet_is_found_beside_a_helmeted_rider(self):
+        rider, pillion = (0.2, -0.3), (-0.3, -0.45)
+        evs = [evid(jd.HELMET, heads=[head(jd.HELMET, 0.75, rider)]) for _ in range(4)]
+        evs += [evid(jd.MISSING, heads=[head(jd.HELMET, 0.7, rider), head(jd.MISSING, 0.6, pillion)]) for _ in range(2)]
+        self.assertEqual(jd.decide(evs)[0], jd.MISSING)
+        rl = jd.riders_summary(evs)
+        self.assertEqual(sorted(r["frames"] for r in rl), [2, 6])
 
-        class Res:
-            def __init__(s, boxes): s.boxes = boxes
+    def test_head_seen_in_one_frame_of_several_does_not_decide(self):
+        evs = [evid(jd.HELMET, heads=[head(jd.HELMET, 0.75, (0.2, -0.3))]) for _ in range(3)]
+        evs.append(evid(jd.MISSING, heads=[head(jd.HELMET, 0.75, (0.2, -0.3)), head(jd.MISSING, 0.9, (1.4, -0.2))]))   # a passer-by
+        self.assertEqual(jd.decide(evs)[0], jd.HELMET)
 
-        class Model:
-            names = {0: "bike", 1: "helmet", 2: "no-helmet", 3: "number-plate"}
-            out = []
-            def predict(s, crop, **kw): return [Res(s.out)]
-
-        m = Model()
-        jd._STATE.update(model=m, custom=True, names=dict(m.names))
-        r = jd.find_plate(frame, [50, 50, 200, 250])
-        self.assertEqual(r, {"detected": False, "conf": None, "box": None})
-        m.out = [Box(3, 0.6, [10, 20, 40, 35]), Box(1, 0.9, [0, 0, 5, 5])]
-        r = jd.find_plate(frame, [50, 50, 200, 250])
-        self.assertTrue(r["detected"])
-        self.assertEqual(r["box"], [round(35 + 10, 1), round(30 + 20, 1), round(35 + 40, 1), round(30 + 35, 1)])
+    def test_no_rider_needs_every_frame_to_agree(self):
+        nr = lambda: evid(jd.NO_RIDER, reason="no rider found on the two-wheeler")
+        self.assertEqual(jd.decide([nr()] * 3)[0], jd.NO_RIDER)
+        self.assertEqual(jd.decide([nr()] * 2)[0], jd.UNCERTAIN)
+        self.assertEqual(jd.decide([nr()] * 2, min_no_rider=2)[0], jd.NO_RIDER)
+        v, why = jd.decide([nr()] * 5 + [evid(jd.UNCERTAIN, reason="head too small to judge")])
+        self.assertEqual((v, why), (jd.UNCERTAIN, "head too small to judge"))     # one frame saw a head
+        self.assertEqual(jd.decide([nr()] * 2 + [evid(jd.HELMET, 0.8)])[0], jd.HELMET)
+        self.assertEqual(jd.decide([])[0], jd.UNCERTAIN)
 
     def test_stock_judge_is_declared_unvalidated(self):
-        st = jd.status()
-        self.assertFalse(st["validated"])
+        self.assertFalse(jd.status()["validated"])
+
+
+class EvidenceTests(unittest.TestCase):
+    """judge.evidence(): which detections of the rider model count as the heads of THIS two-wheeler."""
+
+    def setUp(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        self.bike = [800, 600, 1000, 900]
+        self.rider = [820, 380, 980, 820]
+        self.view = jd.make_view(frame, self.bike, [self.rider])
+        self.ox, self.oy = self.view["origin"]
+
+    def det(self, name, conf, x1, y1, x2, y2):
+        """A detection given in FRAME pixels, returned in crop pixels as the model would."""
+        return (name, conf, [x1 - self.ox, y1 - self.oy, x2 - self.ox, y2 - self.oy])
+
+    def test_crop_is_the_rider_zone_with_side_margin(self):
+        v = self.view
+        self.assertEqual(v["zone"], [800.0, 380.0, 1000.0, 900.0])                  # bike joined with its rider
+        self.assertEqual(v["origin"], (int(800 - 0.6 * 200), int(380 - 0.15 * 520)))
+        self.assertEqual(v["crop"].shape[:2], (int(900 + 0.05 * 520) - v["origin"][1], int(1000 + 0.6 * 200) - v["origin"][0]))
+        self.assertTrue(v["near"])                                                  # a rider is linked
+        self.assertEqual(jd.rider_zone(self.bike, [], 1080, 1920), jd.bike_rider_box(self.bike, 1080, 1920))
+
+    def test_rider_head_counts_and_duplicate_boxes_of_one_head_merge(self):
+        e = jd.evidence([self.det("helmet", 0.8, 870, 390, 930, 450), self.det("no-helmet", 0.3, 872, 392, 931, 452)], self.view)
+        self.assertEqual((e["verdict"], len(e["heads"]), e["heads"][0]["conf"], e["heads"][0]["noHelmetConf"]), (jd.HELMET, 1, 0.8, 0.3))
+
+    def test_heads_of_others_and_outside_the_zone_do_not_count(self):
+        far = self.det("no-helmet", 0.9, 1080, 400, 1140, 460)                     # beside the bike, outside the rider zone
+        low = self.det("helmet", 0.9, 870, 820, 930, 880)                           # on the seat / lap, below the bike's middle
+        e = jd.evidence([far, low], self.view)
+        self.assertEqual((e["heads"], e["verdict"], e["seen"]), ([], jd.UNCERTAIN, 2))
+        other = [760, 370, 815, 800]                                                # a pedestrian standing at the bike's edge
+        view = dict(self.view, others=[other])
+        e = jd.evidence([self.det("no-helmet", 0.9, 770, 375, 805, 410)], view)
+        self.assertEqual(e["heads"], [])
+        e = jd.evidence([self.det("no-helmet", 0.9, 870, 390, 930, 450)], view)    # the rider's own head still counts
+        self.assertEqual(e["verdict"], jd.MISSING)
+
+    def test_tiny_weak_ambiguous_and_too_wide_heads_are_not_evidence(self):
+        tiny = jd.evidence([self.det("helmet", 0.9, 880, 400, 900, 421)], self.view)        # 20 px
+        self.assertEqual((tiny["verdict"], tiny["reason"], tiny["tiny"]), (jd.UNCERTAIN, "head too small to judge", 1))
+        self.assertEqual(jd.evidence([self.det("helmet", 0.78, 880, 400, 900, 421)], self.view, min_head_px=16)["verdict"], jd.HELMET)
+        weak = jd.evidence([self.det("helmet", 0.3, 870, 390, 930, 450)], self.view)
+        self.assertEqual((weak["verdict"], weak["weak"]), (jd.UNCERTAIN, 1))
+        amb = jd.evidence([self.det("helmet", 0.45, 870, 390, 930, 450), self.det("no-helmet", 0.42, 870, 390, 930, 450)], self.view)
+        self.assertEqual((amb["verdict"], amb["ambiguous"]), (jd.UNCERTAIN, 1))
+        wide = jd.evidence([self.det("helmet", 0.9, 820, 400, 960, 470)], self.view)          # 140 px wide on a 200 px zone
+        self.assertEqual((wide["verdict"], wide["foreign"]), (jd.UNCERTAIN, 1))
+        self.assertEqual(DEFAULTS["twhelmet"]["minHeadPx"], 28)
+        self.assertEqual(validate("twhelmet", dict(DEFAULTS["twhelmet"], minHeadPx=4), []), ["minHeadPx must be between 8 and 200"])
+
+    def test_no_rider_only_without_any_head_or_person(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        alone = jd.make_view(frame, self.bike, [])
+        self.assertEqual(jd.evidence([], alone)["verdict"], jd.NO_RIDER)
+        self.assertEqual(jd.evidence([], jd.make_view(frame, self.bike, [], near=True))["reason"], "head not visible")
+        self.assertEqual(jd.evidence([], self.view)["verdict"], jd.UNCERTAIN)                 # a rider is linked: head hidden
+        ox, oy = alone["origin"]
+        stray = ("no-helmet", 0.5, [1500 - ox, 450 - oy, 1540 - ox, 490 - oy])                # a head somewhere in the crop
+        self.assertEqual(jd.evidence([stray], alone)["verdict"], jd.UNCERTAIN)
+
+    def test_plate_from_the_same_pass(self):
+        e = jd.evidence([self.det("number-plate", 0.6, 870, 800, 930, 830)], self.view)
+        self.assertEqual(e["plate"], {"detected": True, "conf": 0.6, "box": [870.0, 800.0, 930.0, 830.0]})
+        self.assertEqual(jd.evidence([], self.view)["plate"], {"detected": False, "conf": None, "box": None})
+        self.assertIsNone(jd.evidence([], self.view, plate_class=False)["plate"])          # a model without plates: unknown, not "no plate"
 
 
 class ZoneTests(unittest.TestCase):
@@ -260,233 +350,129 @@ class BikeAreaFallbackTests(unittest.TestCase):
         self.assertEqual(b[1], 0.0)                                   # 50 - 0.7*100 clipped at the frame top
         self.assertEqual(jd.bike_rider_box((100, 400, 200, 500), 1080, 1920)[1], 330.0)
 
-    def test_unlinked_bike_is_judged_by_its_own_area_with_the_rider_model(self):
-        bike = {"box": [100, 400, 200, 500], "tid": 1}
-        old = dict(jd._STATE)
+
+class DuplicateTrackTests(unittest.TestCase):
+    """One two-wheeler boxed twice by the detector, two track ids (snapshots 2026-12-17 20:08:52 / 20:32:30)."""
+
+    def test_same_vehicle(self):
+        self.assertTrue(ce.same_vehicle([1181, 384, 1485, 857], [1156, 314, 1439, 797]))     # field case, IoU 0.61
+        self.assertTrue(ce.same_vehicle([100, 100, 300, 400], [110, 200, 290, 390]))         # front half inside the whole bike
+        self.assertFalse(ce.same_vehicle([100, 100, 300, 400], [320, 100, 520, 400]))        # side by side
+        self.assertFalse(ce.same_vehicle([100, 100, 400, 500], [200, 150, 260, 230]))        # a far, small bike behind
+        self.assertEqual(sorted(map(sorted, ce.group_two_wheelers([[0, 0, 10, 10], [500, 0, 600, 100], [1, 1, 10, 10]]))), [[0, 2], [1]])
+
+    def test_two_track_ids_on_one_bike_are_one_crossing_judged_together(self):
+        got = Collect()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.8) if v["riders"] else evid(jd.NO_RIDER, reason="no rider found")))
+
+        def script(i):
+            # the bike rides diagonally; its second box sits higher and to the side, so it crosses 2 frames later 120 px away -
+            # too far for the tracker's same-spot dedupe (field case: 173 px)
+            whole = bike(1, 600 + 30 * i, 300 + 18 * i, h=260, w=260)
+            part = bike(2, 660 + 30 * i, 260 + 18 * i, h=230, w=200)
+            x = 600 + 30 * i
+            rider = person(10, x, whole["box"][3] - 60, h=400, w=120)
+            return [whole, part, rider]
+        eng = ScriptedEngine(got, script)
         try:
-            jd._STATE.update(custom=True, tried=True)
-            items = ce.CrossingEngine._rider_items([], [], bike, 1080, 1920)
-            self.assertEqual([(k, t) for k, t, _b in items], [("bike-area", "bike-area")])
-            jd._STATE.update(custom=False)
-            Path_ok = jd._custom_expected()
-            self.assertFalse(Path_ok)
-            self.assertEqual(ce.CrossingEngine._rider_items([], [], bike, 1080, 1920), [])
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+            run(eng, 20, sleep=0.01)
+            time.sleep(0.5)
+            ev = got.wait(1, 6)
+            self.assertEqual(len(ev), 1, [e["tid"] for _m, e, *_ in ev])
+            e = ev[0][1]
+            self.assertEqual(e["label"], "Helmet compliant")
+            self.assertEqual(eng.view("twhelmet")["decision"]["duplicateTracks"], 1)
+            self.assertEqual(eng.view("twhelmet")["crossings"], 1)
         finally:
-            jd._STATE.clear()
-            jd._STATE.update(old)
+            eng.close()
 
 
 class ConfirmedCategoryTests(unittest.TestCase):
-    """Three classes when the evidence is sufficient, unverified otherwise - the gates that stop false confirmations."""
-
-    def setUp(self):
-        self.saved = dict(jd._STATE)
-        jd._STATE["custom"] = True
-        self.top = np.zeros((200, 120, 3), np.uint8)
-
-    def tearDown(self):
-        jd._STATE.clear()
-        jd._STATE.update(self.saved)
-
-    def test_no_rider_vote_only_from_bike_area_with_no_head_at_all(self):
-        none = lambda c: (0.0, 0.0, {"heads": 0, "tiny": 0, "headPx": 0})
-        r = jd.judge_crop(self.top, classify=none, heads=lambda c: [], bike_area=True)
-        self.assertEqual((r["verdict"], r["reason"]), (jd.NO_RIDER, "no rider head found on the two-wheeler"))
-        r = jd.judge_crop(self.top, classify=none, heads=lambda c: [], bike_area=False)       # a person WAS linked: head hidden
-        self.assertEqual((r["verdict"], r["reason"]), (jd.UNCERTAIN, "head not visible"))
-
-    def test_head_near_but_not_on_the_bike_blocks_vehicle_only(self):
-        near = lambda c: (0.0, 0.0, {"heads": 0, "tiny": 0, "headPx": 0, "foreign": 1})
-        r = jd.judge_crop(self.top, classify=near, heads=lambda c: [], bike_area=True)
-        self.assertEqual((r["verdict"], r["reason"]), (jd.UNCERTAIN, "head seen near, not on, the two-wheeler"))
-
-    def test_tiny_head_never_confirms_anything(self):
-        tiny = lambda c: (0.0, 0.0, {"heads": 0, "tiny": 1, "headPx": 0})          # _classify dropped a 9 px head
-        for ba in (True, False):
-            r = jd.judge_crop(self.top, classify=tiny, heads=lambda c: [], bike_area=ba)
-            self.assertEqual((r["verdict"], r["reason"]), (jd.UNCERTAIN, "head too small to judge"), ba)
-
-    def test_classify_drops_small_heads_and_lower_boxes(self):
-        class Box:
-            def __init__(s, c, conf, xyxy): s.cls, s.conf, s.xyxy = c, conf, [np.array(xyxy, float)]
-
-        class Res:
-            def __init__(s, boxes): s.boxes = boxes
-
-        class Model:
-            out = []
-            def predict(s, crop, **kw): return [Res(s.out)]
-
-        m = Model()
-        names = {0: "bike", 1: "helmet", 2: "no-helmet", 3: "number-plate"}
-        crop = np.zeros((200, 120, 3), np.uint8)
-        m.out = [Box(1, 0.9, [10, 10, 20, 20])]                                  # 10 px helmet: too small
-        self.assertEqual(jd._classify(m, names, crop, 640, True), (0.0, 0.0, {"heads": 0, "tiny": 1, "headPx": 0, "foreign": 0}))
-        m.out = [Box(1, 0.9, [10, 150, 40, 180])]                                # helmet in the lower part (on the lap / mirror)
-        self.assertEqual(jd._classify(m, names, crop, 640, True)[2]["heads"], 0)
-        m.out = [Box(2, 0.7, [10, 10, 40, 40]), Box(0, 0.9, [0, 0, 120, 200]), Box(3, 0.8, [5, 170, 50, 190])]
-        pos, neg, info = jd._classify(m, names, crop, 640, True)
-        self.assertEqual((pos, neg, info), (0.0, 0.7, {"heads": 1, "tiny": 0, "headPx": 30, "foreign": 0}))
-
-    def test_rear_view_head_of_20px_never_confirms(self):
-        """Field case 2026-10-30, track 429: a bare head seen from behind at ~20 px was called helmet twice -> 'compliant'."""
-        class Box:
-            def __init__(s, c, conf, xyxy): s.cls, s.conf, s.xyxy = c, conf, [np.array(xyxy, float)]
-
-        class Res:
-            def __init__(s, boxes): s.boxes = boxes
-
-        class Model:
-            out = [Box(1, 0.78, [100, 10, 120, 31])]                              # 20 x 21 px "helmet"
-            def predict(s, crop, **kw): return [Res(s.out)]
-
-        names = {0: "bike", 1: "helmet", 2: "no-helmet", 3: "number-plate"}
-        crop = np.zeros((300, 330, 3), np.uint8)
-        pos, neg, info = jd._classify(Model(), names, crop, 640, True)              # default floor 28 px
-        self.assertEqual((pos, info["heads"], info["tiny"]), (0.0, 0, 1))
-        pos, neg, info = jd._classify(Model(), names, crop, 640, True, min_head_px=16)
-        self.assertEqual((pos, info["heads"]), (0.78, 1))
-        self.assertEqual(DEFAULTS["twhelmet"]["minHeadPx"], 28)
-        self.assertEqual(validate("twhelmet", dict(DEFAULTS["twhelmet"], minHeadPx=4), []), ["minHeadPx must be between 8 and 200"])
-
-    def test_head_wider_than_its_bike_is_foreign(self):
-        class Box:
-            def __init__(s, c, conf, xyxy): s.cls, s.conf, s.xyxy = c, conf, [np.array(xyxy, float)]
-
-        class Res:
-            def __init__(s, boxes): s.boxes = boxes
-
-        class Model:
-            out = []
-            def predict(s, crop, **kw): return [Res(s.out)]
-
-        m = Model()
-        names = {0: "bike", 1: "helmet", 2: "no-helmet", 3: "number-plate"}
-        crop = np.zeros((400, 450, 3), np.uint8)                                # bike-area crop: the bike is the middle third (150 px)
-        m.out = [Box(1, 0.9, [170, 0, 290, 80]), Box(1, 0.6, [190, 80, 230, 130])]   # 120 px "helmet" = a parked bike behind; 40 px head
-        pos, neg, info = jd._classify(m, names, crop, 640, True, ref_w=150)
-        self.assertEqual((pos, info["heads"], info["foreign"]), (0.6, 1, 1))
-        pos, neg, info = jd._classify(m, names, crop, 640, True)                  # no reference width: no size rule
-        self.assertEqual((pos, info["heads"]), (0.9, 2))
-
-    def test_no_rider_needs_every_vote_to_agree(self):
-        self.assertEqual(jd.decide([jd.NO_RIDER] * 3), jd.NO_RIDER)
-        self.assertEqual(jd.decide([jd.NO_RIDER] * 2), jd.UNCERTAIN)
-        self.assertEqual(jd.decide([jd.NO_RIDER] * 5 + [jd.UNCERTAIN]), jd.UNCERTAIN)   # one frame showed a head
-        self.assertEqual(jd.decide([jd.NO_RIDER] * 2 + [jd.HELMET] * 2), jd.HELMET)
-        self.assertEqual(jd.decide([jd.NO_RIDER] * 2, min_no_rider=2), jd.NO_RIDER)
+    """Three classes when the evidence is sufficient, unverified otherwise; "vehicle only" is the exception."""
 
     def test_event_carries_category_and_vehicle_only_count(self):
-        orig = jd.judge_crop
-
-        def fake(top, *a, **k):
-            return {"verdict": jd.NO_RIDER, "helmetConf": 0.0, "noHelmetConf": 0.0, "views": 1, "reason": "scripted", "source": "scripted"}
-        jd.judge_crop = fake
         got = Collect()
-        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i)])          # two-wheeler, nobody on it
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.NO_RIDER, reason="no rider found on the two-wheeler")))
+        # a parked two-wheeler: its box jitters over the line once, it does not ride
+        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 345 if i < 12 else 378)])
         try:
-            jd._STATE["tried"] = True
             eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minNoRiderVotes=1))
-            run(eng, 20)
-            ev = got.wait(1, 6)
-            self.assertEqual(len(ev), 1)
-            e = ev[0][1]
+            run(eng, 16)
+            e = got.wait(1, 6)[0][1]
             self.assertEqual((e["label"], e["category"], e["confirmed"]), ("Vehicle only", "Only Vehicle Detected", True))
+            self.assertLess(e["speed"], 0.3)
             self.assertEqual(eng.view("twhelmet")["counts"]["vehicleOnly"], 1)
         finally:
             eng.close()
-            jd.judge_crop = orig
 
-    def test_vehicle_only_refused_for_a_two_wheeler_that_travelled(self):
-        orig = jd.judge_crop
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.NO_RIDER, "helmetConf": 0.0, "noHelmetConf": 0.0, "views": 1,
-                                              "reason": "no rider head found on the two-wheeler", "source": "scripted"}
+    def test_vehicle_only_refused_for_a_two_wheeler_that_rides(self):
+        """Snapshots 2026-12-17 20:32:30 / 20:32:44: blurred riders on moving bikes were reported "vehicle only"."""
         got = Collect()
-        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 20 + 40 * i, h=120, w=120)])   # 40 px a frame: travels several bike lengths before the line
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.NO_RIDER, reason="no rider found on the two-wheeler")))
+        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 20 + 40 * i, h=120, w=120)])
         try:
-            jd._STATE["tried"] = True
-            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minNoRiderVotes=1, verdictGraceSec=0))   # decide at the line
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minNoRiderVotes=1))
             run(eng, 24)
             e = got.wait(1, 6)[0][1]
-            self.assertGreater(e["travel"], 1.5)
+            self.assertGreater(e["speed"], 0.3)
             self.assertEqual((e["label"], e["category"], e["why"]), ("Helmet unverified", None, "moving two-wheeler, rider not seen"))
         finally:
             eng.close()
-            jd.judge_crop = orig
 
     def test_vehicle_only_refused_for_a_far_small_two_wheeler(self):
-        """Recording 2026-11-02, frame 4119: an 80 px two-wheeler entering at the picture edge was confirmed "vehicle only" -
-        its rider's head could never reach minHeadPx, so "no head found" means nothing there."""
-        orig = jd.judge_crop
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.NO_RIDER, "helmetConf": 0.0, "noHelmetConf": 0.0, "views": 1,
-                                              "reason": "no rider head found on the two-wheeler", "source": "scripted"}
+        """Recording 2026-11-02, frame 4119: an 80 px two-wheeler at the picture edge was confirmed "vehicle only"."""
         got = Collect()
-        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i, h=80, w=70)])      # 80 px tall, barely moving
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.NO_RIDER, reason="no rider found on the two-wheeler")))
+        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 345 if i < 12 else 378, h=80, w=70)])
         try:
-            jd._STATE["tried"] = True
             eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minNoRiderVotes=1, minBoxFrac=0.01))
-            e = (run(eng, 20), got.wait(1, 6))[1][0][1]           # default grace: held 1.5 s, still unverified at the deadline
-            self.assertEqual((e["label"], e["category"]), ("Helmet unverified", None))
-            self.assertEqual(e["why"], "two-wheeler too small to tell whether it has a rider (decided 1.5 s after the crossing)")
-            self.assertEqual(e["decidedAfterSec"], 1.5)
+            run(eng, 16)
+            e = got.wait(1, 6)[0][1]
+            self.assertEqual((e["label"], e["category"], e["why"]), ("Helmet unverified", None, "two-wheeler too small to tell whether it has a rider"))
+            self.assertNotIn("decidedAfterSec", e)
         finally:
             eng.close()
-            jd.judge_crop = orig
 
-    def test_person_near_the_bike_blocks_vehicle_only(self):
-        bike_ = {"box": [100, 400, 200, 500], "tid": 1}
-        jd._STATE["tried"] = True
-        items = ce.CrossingEngine._rider_items([], [{"box": [90, 300, 150, 480], "tid": 7}], bike_, 1080, 1920)   # standing beside it, not linked
-        self.assertEqual([k for k, _t, _b in items], ["bike-area+person"])
-        items = ce.CrossingEngine._rider_items([], [{"box": [900, 300, 960, 480], "tid": 7}], bike_, 1080, 1920)  # far away
-        self.assertEqual([k for k, _t, _b in items], ["bike-area"])
-        none = lambda c: (0.0, 0.0, {"heads": 0, "tiny": 0, "headPx": 0})
-        self.assertEqual(jd.judge_crop(self.top, classify=none, heads=lambda c: [], bike_area=False)["verdict"], jd.UNCERTAIN)
-
-    def test_pending_crops_are_judged_at_the_crossing_when_the_judge_thread_lags(self):
-        """Field finding 2026-10-30: every crossing had 1-2 votes because the judge thread (CPU) was behind, so a helmet at
-        0.75 stayed unverified. Approach crops are kept per rider and judged at the crossing if still waiting."""
-        rh = jd.RiderHistory()
-        crop = np.zeros((60, 40, 3), np.uint8)
-        calls = []
-        orig = jd.judge_crop
-        jd.judge_crop = lambda top, *a, **k: (calls.append(k.get("bike_area")) or {"verdict": jd.HELMET, "helmetConf": 0.75, "noHelmetConf": 0.0,
-                                                                                   "views": 1, "reason": "scripted", "source": "scripted"})
+    def test_person_next_to_the_bike_blocks_vehicle_only(self):
+        got = Collect()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.NO_RIDER, reason="no rider found on the two-wheeler")))
+        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 345 if i < 12 else 378), person(7, 560, 360, h=300, w=100)])
         try:
-            for _ in range(6):                                   # six approach frames, the judge thread never ran
-                rh.queue(crop, True)
-            self.assertEqual(len(rh.pending), jd.RiderHistory.KEEP)   # only the last 4 are kept
-            self.assertEqual(rh.judge_pending(limit=1), 1)         # what the judge thread does when it has time
-            self.assertEqual(rh.judge_pending(), 3)                # what the crossing does with the rest
-            self.assertEqual((list(rh.votes), calls), ([jd.HELMET] * 4, [True] * 4))
-            self.assertEqual(rh.verdict(), jd.HELMET)
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minNoRiderVotes=1))
+            run(eng, 16)
+            e = got.wait(1, 6)[0][1]
+            self.assertEqual((e["label"], e["why"]), ("Helmet unverified", "a person was on or next to the two-wheeler, head not found"))
         finally:
-            jd.judge_crop = orig
+            eng.close()
+
+    def test_best_views_wait_and_the_best_is_judged_first(self):
+        ve = ce._Vehicle()
+        fake = patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.6)))
+        for q in (5, 50, 1, 40, 30, 20):
+            ve.offer({"quality": q, "fid": q, "bike": [0, 0, 1, 1], "zone": [0, 0, 1, 1]})
+        self.assertEqual([v["quality"] for v in ve.pending], [50, 40, 30, 20])       # only the best KEEP views wait
+        self.assertEqual(ve.judge(1, {}, {}), 1)
+        self.assertEqual(fake.calls, [(50, False)])
+        self.assertEqual(ve.verdict[0], jd.HELMET)                                    # 0.6 decides on its own
 
     def test_slow_judge_thread_still_yields_a_confirmed_crossing(self):
-        orig = jd.judge_crop
-
-        def slow(top, *a, **k):
-            time.sleep(0.15)                                       # ~ the rider model on the box CPU
-            return {"verdict": jd.HELMET, "helmetConf": 0.8, "noHelmetConf": 0.0, "views": 1, "reason": "scripted", "source": "scripted"}
-        jd.judge_crop = slow
         got = Collect()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.8), delay=0.15))      # ~ the rider model on the box CPU
         eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i), rider_on(bike(1, 640, 330 + 18 * i), 10)])
         try:
-            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))          # default: 2 helmet votes needed
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
             run(eng, 20)
             e = got.wait(1, 10)[0][1]
-            self.assertGreaterEqual(len(e["riders"][0]["votes"]), 2, e["riders"][0])
             self.assertEqual((e["label"], e["category"]), ("Helmet compliant", "Helmet Detected"))
+            self.assertGreaterEqual(e["framesJudged"], 1)
+            self.assertEqual(e["ridersLinked"], 1)
         finally:
             eng.close()
-            jd.judge_crop = orig
 
     def test_unverified_event_is_not_confirmed(self):
-        orig = jd.judge_crop
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.UNCERTAIN, "helmetConf": 0.2, "noHelmetConf": 0.1, "views": 1,
-                                              "reason": "head too small to judge", "source": "scripted"}
         got = Collect()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.UNCERTAIN, reason="head too small to judge")))
         eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i), rider_on(bike(1, 640, 330 + 18 * i), 10)])
         try:
             eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
@@ -496,101 +482,109 @@ class ConfirmedCategoryTests(unittest.TestCase):
             self.assertIn("head too small to judge", e["why"])
         finally:
             eng.close()
-            jd.judge_crop = orig
 
 
-class GraceWindowTests(unittest.TestCase):
-    """verdictGraceSec (2026-11-19): a crossing unverified AT the line waits while the rider is judged beyond it - the sharp
-    part of the picture is often after the line - and is reported with the crossing's own time once the votes allow, at
-    the deadline, or when the track is lost."""
+_Vehicle_SATURATED = ce._Vehicle.SATURATED
 
-    def setUp(self):
-        self.orig = jd.judge_crop
-        jd._STATE["tried"] = True
 
-    def tearDown(self):
-        jd.judge_crop = self.orig
+class DecideAtTheLineTests(unittest.TestCase):
+    """The verdict is settled from frames BEFORE the line; nothing waits for frames after it (verdictGraceSec is gone)."""
 
     def _script(self, i):
-        b = bike(1, 640, 330 + 18 * i)
+        b = bike(1, 640, 230 + 18 * i)                                   # crosses the y=360 line at frame 8
         return [b, rider_on(b, 10)]
 
-    def test_unverified_at_the_line_confirmed_from_frames_after_it(self):
-        """Votes: UNCERTAIN until frame 8 (bike at 474, past the 360 line), HELMET afterwards -> compliant, crossing time kept."""
-        seen = {"n": 0}
-
-        def judge(top, *a, **k):
-            seen["n"] += 1
-            v = jd.HELMET if seen["n"] > 8 else jd.UNCERTAIN
-            return {"verdict": v, "helmetConf": 0.9 if v == jd.HELMET else 0.3, "noHelmetConf": 0.0, "views": 1,
-                    "reason": "scripted" if v == jd.HELMET else "head too small to judge", "source": "scripted"}
-        jd.judge_crop = judge
+    def test_verdict_ready_before_the_line_needs_no_inference_at_the_crossing(self):
         got = Collect()
+        fake = patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.8)))
         eng = ScriptedEngine(got, self._script)
         try:
-            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, judgeEvery=1, maxJudgePerFrame=1, verdictGraceSec=1.5))
-            run(eng, 20, sleep=0.03)                                     # 2 s of frames, judge thread keeps up
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+            run(eng, 12, sleep=0.03)                                    # the judge thread keeps up
             e = got.wait(1, 6)[0][1]
-            self.assertEqual((e["label"], e["category"], e["confirmed"]), ("Helmet compliant", "Helmet Detected", True))
-            self.assertLess(e["capturedAt"], 1000.5)                      # the event carries the time of the crossing itself
-            self.assertGreater(e["decidedAfterSec"], 0.0)
-            self.assertLessEqual(e["decidedAfterSec"], 1.5)
-            self.assertIn("decided", e["why"])
-            v = eng.view("twhelmet")
-            self.assertEqual((v["counts"]["compliant"], v["grace"]["decided"], v["grace"]["waiting"]), (1, 1, 0))
+            self.assertEqual((e["label"], e["category"]), ("Helmet compliant", "Helmet Detected"))
+            self.assertTrue(all(fid < e["frameId"] for fid, _a in fake.calls), fake.calls)     # only frames before the line
+            self.assertLessEqual(len(fake.calls), _Vehicle_SATURATED + 1, fake.calls)        # clear and agreeing: no more views
+            self.assertEqual(eng.view("twhelmet")["decision"], {"readyBeforeLine": 1, "judgedAtLine": 0, "duplicateTracks": 0})
+            self.assertNotIn("decidedAfterSec", e)
+            self.assertNotIn("verdictGraceSec", DEFAULTS["twhelmet"])
         finally:
             eng.close()
 
-    def test_still_unverified_at_the_deadline_is_reported_once_with_the_crossing_time(self):
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.UNCERTAIN, "helmetConf": 0.2, "noHelmetConf": 0.1, "views": 1,
-                                              "reason": "head too small to judge", "source": "scripted"}
+    def test_undecided_approach_is_finished_at_the_line_with_the_augmented_crossing_frame(self):
         got = Collect()
+        fake = patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.7) if aug else evid(jd.UNCERTAIN, reason="head not visible")))
         eng = ScriptedEngine(got, self._script)
         try:
-            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, verdictGraceSec=1.0))
-            run(eng, 8)                                                   # crossing at ~1000.2, frames stop at 1000.7: not due yet
-            time.sleep(0.3)
-            self.assertEqual(len(got.ev), 0)                              # held, nothing reported
-            self.assertEqual(eng.view("twhelmet")["grace"]["waiting"], 1)
-            run(eng, 20)                                                  # frame ids restart but time runs on past the deadline
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+            run(eng, 12, sleep=0.03)
+            e = got.wait(1, 6)[0][1]
+            self.assertEqual(e["label"], "Helmet compliant")
+            self.assertEqual([c for c in fake.calls if c[1]], [(e["frameId"], True)])          # one augmented pass: the crossing frame
+            self.assertEqual(eng.view("twhelmet")["decision"]["judgedAtLine"], 1)
+        finally:
+            eng.close()
+
+    def test_frames_after_the_line_are_not_used(self):
+        got = Collect()
+        fake = patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.9) if (v.get("fid") or 0) > 9 else evid(jd.UNCERTAIN, reason="head not visible")))
+        eng = ScriptedEngine(got, self._script)
+        try:
+            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+            run(eng, 20, sleep=0.02)
             e = got.wait(1, 6)
             self.assertEqual(len(e), 1)
-            e = e[0][1]
-            self.assertEqual((e["label"], e["category"], e["decidedAfterSec"]), ("Helmet unverified", None, 1.0))
-            self.assertLess(e["capturedAt"], 1000.5)
-            self.assertEqual(eng.view("twhelmet")["grace"]["expired"], 1)
+            self.assertEqual(e[0][1]["label"], "Helmet unverified")
+            self.assertTrue(all(fid <= e[0][1]["frameId"] for fid, _a in fake.calls), fake.calls)
         finally:
             eng.close()
 
-    def test_held_crossing_is_decided_when_the_engine_closes(self):
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.UNCERTAIN, "helmetConf": 0.2, "noHelmetConf": 0.1, "views": 1,
-                                              "reason": "head not visible", "source": "scripted"}
+    def test_crossing_is_reported_when_the_engine_closes(self):
         got = Collect()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(jd.UNCERTAIN, reason="head not visible"), delay=0.05))
         eng = ScriptedEngine(got, self._script)
-        eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, verdictGraceSec=5.0))
-        run(eng, 6)
-        time.sleep(0.3)
-        self.assertEqual(len(got.ev), 0)
-        eng.close()                                                       # the camera stops: the held crossing is not lost
+        eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+        run(eng, 9)
+        eng.close()                                                     # the camera stops right after the crossing
         e = got.wait(1, 3)
         self.assertEqual(len(e), 1)
         self.assertEqual(e[0][1]["label"], "Helmet unverified")
 
-    def test_zero_grace_decides_at_the_line(self):
-        jd.judge_crop = lambda top, *a, **k: {"verdict": jd.UNCERTAIN, "helmetConf": 0.2, "noHelmetConf": 0.1, "views": 1,
-                                              "reason": "head not visible", "source": "scripted"}
+
+class ZoneMarkingTests(unittest.TestCase):
+    """Helmet present -> GREEN zone (compliant), helmet missing -> RED zone (violation), on the snapshot and the live picture."""
+
+    def _run(self, verdict):
         got = Collect()
-        eng = ScriptedEngine(got, self._script)
-        try:
-            eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, verdictGraceSec=0))
-            run(eng, 6)
-            e = got.wait(1, 3)[0][1]
-            self.assertEqual(e["label"], "Helmet unverified")
-            self.assertNotIn("decidedAfterSec", e)
-            self.assertEqual(DEFAULTS["twhelmet"]["verdictGraceSec"], 1.5)
-            self.assertEqual(validate("twhelmet", dict(DEFAULTS["twhelmet"], verdictGraceSec=11), []), ["verdictGraceSec must be between 0 and 10"])
-        finally:
-            eng.close()
+        patch_judge(self, FakeJudge(lambda v, aug: evid(verdict, 0.8)))
+        eng = ScriptedEngine(got, lambda i: [bike(1, 640, 230 + 18 * i), rider_on(bike(1, 640, 230 + 18 * i), 10)])
+        self.addCleanup(eng.close)
+        eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
+        run(eng, 12, sleep=0.03)
+        return eng, got.wait(1, 6)[0]
+
+    @staticmethod
+    def _tint(snap, fr, zone):
+        x1, y1, x2, y2 = (int(v) for v in zone)
+        d = snap[y1 + 10:y2 - 10, x1 + 10:x2 - 10].astype(int) - fr[y1 + 10:y2 - 10, x1 + 10:x2 - 10].astype(int)
+        return d.reshape(-1, 3).mean(axis=0)                            # mean change per channel (B, G, R)
+
+    def test_green_zone_for_helmet(self):
+        _eng, (_m, e, snap, fr) = self._run(jd.HELMET)
+        b, g, r = self._tint(snap, fr, e["zone"])
+        self.assertGreater(g, 10)
+        self.assertLess(r, 0)
+
+    def test_red_zone_for_missing_on_snapshot_and_live_picture(self):
+        eng, (_m, e, snap, fr) = self._run(jd.MISSING)
+        b, g, r = self._tint(snap, fr, e["zone"])
+        self.assertGreater(r, 10)
+        self.assertLess(g, 0)
+        eng.result["mods"]["twhelmet"]["zones"] = [(e["zone"], jd.MISSING, None)]
+        eng.result["t"] = time.time()
+        live = eng.draw(frame(0).copy())
+        b, g, r = self._tint(live, frame(0), e["zone"])
+        self.assertGreater(r, 10)
 
 
 class DatasetCaptureTests(unittest.TestCase):
@@ -675,9 +669,7 @@ class CollectModeTests(unittest.TestCase):
         saved = (config.SNAPSHOT_DIR, config.TWHELMET_COLLECT_MODE)
         config.SNAPSHOT_DIR, config.TWHELMET_COLLECT_MODE = tmp, True
         self.addCleanup(lambda: (setattr(config, "SNAPSHOT_DIR", saved[0]), setattr(config, "TWHELMET_COLLECT_MODE", saved[1])))
-        calls = []
-        orig = jd.judge_crop
-        jd.judge_crop = lambda *a, **k: calls.append(1) or {"verdict": jd.HELMET, "helmetConf": 0.9, "noHelmetConf": 0.0, "views": 1, "reason": "x", "source": "x"}
+        fake = patch_judge(self, FakeJudge(lambda v, aug: evid(jd.HELMET, 0.9)))
         got = Collect()
         eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i), rider_on(bike(1, 640, 330 + 18 * i), 10)])
         try:
@@ -685,7 +677,7 @@ class CollectModeTests(unittest.TestCase):
             run(eng, 20)
             e = got.wait(1, 20)[0][1]                                                 # first call loads the judge model's status
             time.sleep(0.5)
-            self.assertEqual(calls, [])                                               # nothing judged
+            self.assertEqual(fake.calls, [])                                          # nothing judged
             self.assertEqual((e["label"], e["category"], e["riders"]), ("Helmet unverified", None, []))
             self.assertIn("paused", e["why"])
             v = eng.view("twhelmet")
@@ -695,7 +687,6 @@ class CollectModeTests(unittest.TestCase):
             self.assertTrue(list(Path(tmp).rglob("*.jpg")))
         finally:
             eng.close()
-            jd.judge_crop = orig
 
 
 class EveryFrameTests(unittest.TestCase):
@@ -844,40 +835,27 @@ class ScriptedEventTests(unittest.TestCase):
             eng.close()
 
     def test_helmet_verdicts_compliant_missing_unverified(self):
-        for scripted, label, key in (((jd.HELMET,), "Helmet compliant", "compliant"), ((jd.MISSING,), "Helmet missing", "missing"),
-                                     ((jd.UNCERTAIN,), "Helmet unverified", "unverified"),
-                                     ((jd.HELMET, jd.MISSING), "Helmet missing", "missing")):          # pillion without helmet
-            verdicts = list(scripted)
-            orig = jd.judge_crop
-            seq = {"n": 0}
-
-            def fake(top, *a, **k):
-                v = verdicts[seq["n"] % len(verdicts)]
-                seq["n"] += 1
-                return {"verdict": v, "helmetConf": 0.9 if v == jd.HELMET else 0.0, "noHelmetConf": 0.9 if v == jd.MISSING else 0.0,
-                        "views": 2, "reason": "scripted", "source": "scripted"}
-            jd.judge_crop = fake
+        rider, pillion = (0.2, -0.3), (-0.3, -0.45)
+        for heads, label, key in (([head(jd.HELMET, 0.9, rider)], "Helmet compliant", "compliant"),
+                                  ([head(jd.MISSING, 0.9, rider)], "Helmet missing", "missing"),
+                                  ([], "Helmet unverified", "unverified"),
+                                  ([head(jd.HELMET, 0.9, rider), head(jd.MISSING, 0.8, pillion)], "Helmet missing", "missing")):   # pillion without helmet
             got = Collect()
-
-            def script(i):
-                b = bike(1, 640, 330 + 18 * i)
-                out = [b, rider_on(b, 10)]
-                if len(verdicts) == 2:
-                    out.append(dict(rider_on(b, 11), box=[640 + 30, b["box"][1] - 40, 640 + 130, b["box"][3] - 40]))
-                return out
-            eng = ScriptedEngine(got, script)
+            verdict = jd.MISSING if any(hd["verdict"] == jd.MISSING for hd in heads) else (jd.HELMET if heads else jd.UNCERTAIN)
+            fake = FakeJudge(lambda v, aug, heads=heads, verdict=verdict: evid(verdict, heads=list(heads), reason="scripted"))
+            orig = jd.judge_view
+            jd.judge_view = fake
+            eng = ScriptedEngine(got, lambda i: [bike(1, 640, 330 + 18 * i), rider_on(bike(1, 640, 330 + 18 * i), 10)])
             try:
-                # maxJudgePerFrame=0: no approach crops, only the crossing frame is judged, so the scripted verdicts (which
-                # alternate per call, not per rider) land on the riders in a fixed order
-                eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1, minMissingVotes=1, minHelmetVotes=1, maxJudgePerFrame=0))
+                eng.set_module("twhelmet", cfg("twhelmet", minTrackFrames=1))
                 run(eng, 20)
                 ev = got.wait(1, 6)
-                self.assertEqual(len(ev), 1, scripted)
-                self.assertEqual(ev[0][1]["label"], label, scripted)
+                self.assertEqual(len(ev), 1, label)
+                self.assertEqual(ev[0][1]["label"], label, heads)
                 self.assertEqual(eng.view("twhelmet")["counts"][key], 1)
             finally:
                 eng.close()
-                jd.judge_crop = orig
+                jd.judge_view = orig
 
     def test_crossing_event_not_repeated_by_jitter_or_second_track_id(self):
         got = Collect()
@@ -1046,7 +1024,7 @@ class RealModelSimulatedMotionTests(unittest.TestCase):
         ev, v = self._slide("road.jpg", "twhelmet")
         self.assertEqual(v["crossings"], 1)
         e = ev[0][1]
-        self.assertEqual(len(e["riders"]), 1)                                       # the rider was associated with the scooter
+        self.assertEqual(e["ridersLinked"], 1)                                      # the rider was associated with the scooter
         # the stock judge is not validated on motorcycle helmets: it must not claim MISSING for a rider who wears one
         self.assertNotEqual(e["verdict"], jd.MISSING)
         ev, v = self._slide("road.jpg", "pcross")

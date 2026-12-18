@@ -8,10 +8,11 @@ Two measurements, printed side by side, nothing assumed:
         <site>/helmet_detected/  <site>/helmet_not_detected/  <site>/only_vehicle_detected/
     (optional <site>/event_boxes.json = {"photo.jpg": [x1, y1, x2, y2]}: the two-wheeler each photo is about, so that
     other two-wheelers in the picture do not decide the row).
-    Each photo goes through the same path as a live crossing frame: COCO detector -> riders linked to the two-wheeler
-    (bike-area fallback when nobody is linked) -> judge_crop -> one frame-level verdict per two-wheeler. The table is the
-    confusion matrix of that verdict against the folder; "confirmed wrong" is the number that matters for a client.
-Single frames carry no votes, so live results (several frames + vote thresholds) are at least as cautious as this table."""
+    Each photo goes through the same path as a live crossing frame with no other judged frame: COCO detector -> boxes
+    of one two-wheeler joined (engine.group_two_wheelers) with the riders linked to it -> rider zone (judge.make_view) ->
+    plain pass, augmented pass if undecided -> one verdict per two-wheeler. The table is the confusion matrix of that verdict
+    against the folder; "confirmed wrong" is the number that matters for a client.
+Single frames carry no approach frames: live results (several frames weighed) decide at least as often as this table."""
 import argparse
 import json
 import sys
@@ -46,7 +47,7 @@ def use_weights(weights):
     """Point the judge at one weights file (what the backend does on start when rider_helmet.pt exists)."""
     from ultralytics import YOLO
     m = YOLO(weights, task="detect")
-    jd._STATE.update(model=m, names={int(k): str(v).lower() for k, v in m.names.items()}, custom=True, tried=True, error=None)
+    jd._STATE.update(model=m, names={int(k): str(v).lower() for k, v in m.names.items()}, tried=True, error=None)
 
 
 def _iou(a, b):
@@ -55,7 +56,7 @@ def _iou(a, b):
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-9)
 
 
-def judge_photo(det, img, imgsz, hmin, nmin, event_box=None):
+def judge_photo(det, img, imgsz, min_conf, min_score, event_box=None):
     """One frame-level verdict per two-wheeler in the photo, combined the way the engine combines riders of one crossing.
     With `event_box` (the two-wheeler the snapshot was taken for, frame pixels) only that two-wheeler is judged: the
     detector's box that overlaps it best, or the event box itself when the detector misses it in this one frame (the
@@ -70,27 +71,18 @@ def judge_photo(det, img, imgsz, hmin, nmin, event_box=None):
     if not bikes:
         return "no_two_wheeler", []
     riders = ce.associate_riders(persons, bikes)
+    linked = {pi for lst in riders.values() for pi in lst}
     h, w = img.shape[:2]
     per_bike = []
     reasons = []
-    for vi, bike in enumerate(bikes):
-        vs = []
-        for key, _pid, rbox in ce.CrossingEngine._rider_items(riders.get(vi, []), persons, bike, h, w)[:3]:
-            top = jd.head_crop(img, rbox, 1.0 if key == "bike-area" else 0.5)
-            if top is None:
-                vs.append(jd.UNCERTAIN); reasons.append("rider too small"); continue
-            res = jd.judge_crop(top, hmin, nmin, bike_area=(key == "bike-area"))
-            vs.append(res["verdict"]); reasons.append(res["reason"])
-        if not vs:
-            per_bike.append(jd.UNCERTAIN)
-        elif jd.MISSING in vs:
-            per_bike.append(jd.MISSING)
-        elif all(v == jd.HELMET for v in vs):
-            per_bike.append(jd.HELMET)
-        elif all(v == jd.NO_RIDER for v in vs):
-            per_bike.append(jd.NO_RIDER)
-        else:
-            per_bike.append(jd.UNCERTAIN)
+    for members in ce.group_two_wheelers([b["box"] for b in bikes]):
+        box, rboxes, others, near = ce.CrossingEngine.rider_scene(members, bikes, persons, riders, linked, h, w)
+        view = jd.make_view(img, box, rboxes, others, near)
+        ve = ce._Vehicle()
+        if view is not None:
+            ve.judge(0, dict(min_conf=min_conf), dict(min_score=min_score, min_no_rider=1), extra=view)
+        per_bike.append(ve.verdict[0])
+        reasons.append(ve.verdict[1])
     # the photo's class is decided by the most informative two-wheeler in it: a rider verdict beats "vehicle only"
     for v in (jd.MISSING, jd.HELMET, jd.UNCERTAIN, jd.NO_RIDER):
         if v in per_bike:
@@ -98,7 +90,7 @@ def judge_photo(det, img, imgsz, hmin, nmin, event_box=None):
     return "unverified", reasons
 
 
-def site_eval(weights, site, hmin, nmin):
+def site_eval(weights, site, min_conf, min_score):
     use_weights(weights)
     det, _eng, imgsz, _p = ce.load_model()
     conf = {c: Counter() for c in CLASSES}
@@ -110,7 +102,7 @@ def site_eval(weights, site, hmin, nmin):
             img = cv2.imread(str(f))
             if img is None:
                 continue
-            got, reasons = judge_photo(det, img, imgsz, hmin, nmin, boxes.get(f.name))
+            got, reasons = judge_photo(det, img, imgsz, min_conf, min_score, boxes.get(f.name))
             conf[c][got] += 1
             for r in reasons:
                 why[c][r] += 1
@@ -121,8 +113,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", help="data.yaml of the labelled dataset (box metrics on its val and test splits)")
     ap.add_argument("--site", help="folder with helmet_detected/ helmet_not_detected/ only_vehicle_detected/")
-    ap.add_argument("--hmin", type=float, default=0.6)
-    ap.add_argument("--nmin", type=float, default=0.6)
+    ap.add_argument("--min-conf", type=float, default=jd.HEAD_MIN_CONF, help="headMinConf")
+    ap.add_argument("--min-score", type=float, default=jd.DECIDE_MIN_SCORE, help="decideMinScore")
     ap.add_argument("--json", help="write all numbers here")
     ap.add_argument("models", nargs="+", help="name=weights.pt ...")
     a = ap.parse_args()
@@ -134,7 +126,7 @@ def main():
             for split in ("val", "test"):
                 rep[split] = box_metrics(wts, a.data, split)
         if a.site:
-            conf, why = site_eval(wts, a.site, a.hmin, a.nmin)
+            conf, why = site_eval(wts, a.site, a.min_conf, a.min_score)
             rep["site"] = {c: dict(conf[c]) for c in CLASSES}
             rep["site_reasons"] = {c: dict(why[c]) for c in CLASSES}
     if a.data:

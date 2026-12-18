@@ -83,8 +83,10 @@ python3 zone_map.py --judge judge.json --frame <clean frame.jpg> --out zone.jpg 
 * **Lesson: feed own-camera frames as crops, not as whole frames.** The judge runs the model on one rider's crop at 640 px; a whole
   1080p frame at 640 px turns a 40 px head into 13 px. The full-frame run (`in_v3`, 16 epochs) looked fine on mAP and was *worse*
   with the real judge on the own-camera heads (19 right / 1 wrong vs in_v2's 39 / 4). `build_site_crops.py` cuts the labelled
-  frames exactly the way `judge.head_crop` does (person box + 50 % margin, or the bike area stretched upward) and drops "parked"
-  crops in which the head detector still sees a person (166 of 333 - unlabelled bystanders would teach the model to ignore heads).
+  frames exactly the way the judge did then (`judge.head_crop`: person box + 50 % margin, or the bike area stretched upward) and
+  drops "parked" crops in which the head detector still sees a person (166 of 333 - unlabelled bystanders would teach the model
+  to ignore heads). Since 2026-12-18 the judge looks at the rider zone instead (`judge.make_view`: the bike joined with its
+  riders + 60 % side margin, docs/line-crossing.md "Helmet decision"): cut the next round's crops that way.
 * Run `in_v3b` on those crops (same CPU settings, from in_v2, 24 epochs, crops twice): installed as `rider_helmet.pt`. Numbers in
   `../../models/twhelmet/README.md`: own-camera heads confirmed right 39 -> 82 of 215 with 4 -> 1 wrong; untouched test day
   12 / 0 -> 14 / 0 of 33; public tests level.

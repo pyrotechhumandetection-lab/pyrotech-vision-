@@ -1,24 +1,29 @@
 """Helmet judge for riders of two-wheelers (module twhelmet).
 
-What this can and cannot do (measured on staged photos, see backend/models/twhelmet/README.md):
-  * The project's PPE detector (ppe_yolo11n.pt) was trained on CONSTRUCTION helmets. On motorcycle helmets it is
-    unreliable: a black full-face helmet scored helmet 0.00, a rider got "no_helmet" 0.55 while wearing one.
-  * Therefore the stock judge is deliberately conservative. It answers HELMET only on clear helmet evidence,
-    MISSING only on strong "no helmet" evidence in two independent views of the head (body-top crop and a tight
-    crop around the head found by the head detector), and UNCERTAIN otherwise. UNCERTAIN never raises a
-    compliant / missing alert.
-  * "Genuine helmet" (versus a cap, a hood, a hard hat) cannot be established with the stock models. For that,
-    put a model trained on riders at backend/models/twhelmet/rider_helmet.pt (or AIV_TWHELMET_MODEL): its classes
-    are matched by name (helmet / no_helmet / head ...) and it replaces the stock detector. Nothing is retrained
-    or replaced automatically.
-Votes of several frames of the same two-wheeler are combined in `decide` (one noisy frame never decides).
+One judgement per two-wheeler and frame (rework 2026-12-18, measured on the 17-12-2026 gate snapshots, see
+docs/line-crossing.md "Helmet decision"):
+  * The crop is the RIDER ZONE - the two-wheeler's box joined with every person linked to it (nobody linked: the bike
+    box stretched upward over where a rider sits) - widened by 60 % of its width on each side. That is the scale the
+    rider model (rider_helmet.pt: bike / helmet / no-helmet / number-plate) was trained at, and ONE inference sees every
+    rider of the bike, each head and the number plate. The old per-person crop cut the head off tall riders and ran the
+    model once per rider plus once more for the plate.
+  * Only heads over the rider zone and above the middle of the bike count; a head inside the box of a person who is not
+    on this bike (a pedestrian, the rider of the next bike) does not. A head smaller than minHeadPx never counts (below it
+    dark hair and a dark helmet are the same blob), nor one weaker than headMinConf, nor one whose helmet and no-helmet
+    scores are almost equal.
+  * `decide` weighs the heads of every judged frame of one two-wheeler, each rider (rider / pillion, followed by their
+    place on the bike) on its own. Unverified only when no frame showed a usable head, the evidence is too weak
+    (decideMinScore) or it contradicts itself.
+The rider model is required: without backend/models/twhelmet/rider_helmet.pt (or AIV_TWHELMET_MODEL) every crossing is
+reported unverified.
 """
 import logging
+import math
 import os
 import threading
-from collections import deque
+from collections import Counter
 
-import numpy as np
+import cv2
 
 from backend import config
 from backend.runtime import gated
@@ -26,18 +31,24 @@ from backend.runtime import gated
 log = logging.getLogger("aivision.twhelmet")
 
 HELMET, MISSING, UNCERTAIN = "HELMET", "MISSING", "UNCERTAIN"
-NO_RIDER = "NO_RIDER"                # per-frame: the rider model saw the two-wheeler's area and found no head at all
-MIN_HEAD_PX = 28                     # a helmet / head box shorter than this (pixels of the frame) never confirms anything: below it a dark
-                                     # head of hair seen from behind and a dark helmet are the same blob (field case 2026-10-30, track 429;
-                                     # first measurement: wrong answers appear below ~28 px). Setting minHeadPx of the module.
+NO_RIDER = "NO_RIDER"                # a frame / two-wheeler on which the rider model found no head and no person was near
+MIN_HEAD_PX = 28                     # a head box shorter than this (frame pixels) never counts: below it a dark head of hair seen from
+                                     # behind and a dark helmet are the same blob (field case 2026-10-30, track 429). Setting minHeadPx.
+HEAD_MIN_CONF = 0.35                 # weakest head detection that is evidence (setting headMinConf)
+DECIDE_MIN_SCORE = 0.5               # summed confidence the winning answer needs over the judged frames (setting decideMinScore)
+AGREEMENT = 0.7                      # share of a rider's summed evidence the winning answer needs; less = the views disagree
+AMBIGUOUS = 0.15                     # helmet and no-helmet scores of one head closer than this: neither
+SIDE_MARGIN = 0.6                    # crop context on each side, fraction of the rider zone's width (best of 0 / 0.3 / 0.6 / bike area)
+MAX_HEAD_FRAC = 0.6                  # a "head" wider than this share of the rider zone is something else (a parked bike behind)
+RAW_CONF = 0.25                      # detections below this are not looked at at all
 MODELS_DIR = config.BACKEND_DIR / "models" / "twhelmet"
 CUSTOM = os.environ.get("AIV_TWHELMET_MODEL") or str(MODELS_DIR / "rider_helmet.pt")
-POSITIVE = {"helmet", "with_helmet", "with helmet", "wearing_helmet", "helmet_on", "hardhat", "with-helmet"}
+POSITIVE = {"helmet", "with_helmet", "with helmet", "wearing_helmet", "helmet_on", "with-helmet"}
 NEGATIVE = {"no_helmet", "no helmet", "without_helmet", "without helmet", "nohelmet", "head", "bare_head", "no-helmet"}
-HEAD_BAND = (-0.10, 0.45)            # region of the rider box (fractions of its height) that can hold the head
+PLATE_NAMES = {"number-plate", "number_plate", "numberplate", "license-plate", "license_plate", "licence-plate", "plate"}
 
 _LOCK = threading.Lock()
-_STATE = {"model": None, "names": None, "custom": False, "tried": False, "error": None, "head": None}
+_STATE = {"model": None, "names": {}, "tried": False, "error": None}
 
 
 def _load():
@@ -46,15 +57,13 @@ def _load():
             return _STATE["model"]
         _STATE["tried"] = True
         try:
-            from ultralytics import YOLO
-            from backend.detection.ppe import engine as ppe_engine
             from pathlib import Path
-            if Path(CUSTOM).is_file():
-                _STATE.update(model=YOLO(CUSTOM, task="detect"), custom=True)
-                log.info("two-wheeler helmet judge: custom model %s", CUSTOM)
-            elif ppe_engine.DETECTOR.is_file():
-                _STATE.update(model=YOLO(str(ppe_engine.DETECTOR), task="detect"), custom=False)
-            _STATE["names"] = {int(k): str(v).lower() for k, v in (_STATE["model"].names or {}).items()} if _STATE["model"] else {}
+            if not Path(CUSTOM).is_file():
+                raise FileNotFoundError(f"rider helmet model not found: {CUSTOM}")
+            from ultralytics import YOLO
+            model = YOLO(CUSTOM, task="detect")
+            _STATE.update(model=model, names={int(k): str(v).lower() for k, v in (model.names or {}).items()})
+            log.info("two-wheeler helmet judge: %s", CUSTOM)
         except Exception as exc:
             _STATE["error"] = repr(exc)
             log.warning("two-wheeler helmet judge unavailable: %s", exc)
@@ -63,244 +72,248 @@ def _load():
 
 def status():
     _load()
-    return {"model": ("custom: " + os.path.basename(CUSTOM)) if _STATE["custom"] else ("stock PPE detector" if _STATE["model"] else None),
-            "custom": _STATE["custom"], "validated": False, "error": _STATE["error"]}
+    return {"model": ("custom: " + os.path.basename(CUSTOM)) if _STATE["model"] else None, "custom": bool(_STATE["model"]),
+            "validated": False, "error": _STATE["error"]}
 
 
-def _head_boxes(crop):
-    try:
-        from backend.detection import head_count
-        det = head_count.get_detector().detect(crop, 0.4, 320)
-        return [list(map(float, d[:4])) + [float(d[4])] for d in (det if det is not None else [])]
-    except Exception:
-        return []
+# ------------------------------------------------------------------ geometry
+def _iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - ix * iy
+    return ix * iy / u if u > 0 else 0.0
 
 
-MAX_HEAD_FRAC = 0.6                  # a head is never wider than this share of its own two-wheeler / rider box
-
-
-def _classify(model, names, crop, imgsz, custom, min_head_px=MIN_HEAD_PX, ref_w=None):
-    """(best helmet conf, best no_helmet conf, info) in one crop. With the rider model the crop is a whole rider: only a
-    head in its upper part counts (a helmet in the hand or on the bike's mirror does not), and a head box smaller than
-    `min_head_px` is reported in info["tiny"] but never counted - too small to tell a helmet from hair, a cap or a shadow.
-    `ref_w` = width (crop pixels) of the two-wheeler or rider the crop was made for: a "head" wider than MAX_HEAD_FRAC of it
-    is something else (a parked bike or a helmet on a seat behind the rider) and is ignored (info["foreign"]).
-    info = {"heads": usable head boxes, "tiny": head boxes dropped for size, "headPx": shorter side of the best head}."""
-    with _LOCK, gated():
-        r = model.predict(crop, imgsz=640 if custom else imgsz, conf=0.25, verbose=False)[0]
-    pos = neg = 0.0
-    ch = crop.shape[0]
-    info = {"heads": 0, "tiny": 0, "headPx": 0, "foreign": 0}
-    for b in (r.boxes if r.boxes is not None else []):
-        n = names.get(int(b.cls), "")
-        c = float(b.conf)
-        is_pos = n in POSITIVE or (not custom and n == "helmet")
-        is_neg = n in NEGATIVE or (not custom and n == "no_helmet")
-        if not (is_pos or is_neg):
-            continue
-        x1, y1, x2, y2 = (float(v) for v in b.xyxy[0])
-        if custom and (y1 + y2) / 2 > 0.6 * ch:
-            continue
-        side = min(x2 - x1, y2 - y1)
-        if side < min_head_px:
-            info["tiny"] += 1
-            continue
-        if ref_w and (x2 - x1) > MAX_HEAD_FRAC * ref_w:
-            info["foreign"] += 1
-            continue
-        info["heads"] += 1
-        if c >= max(pos, neg):
-            info["headPx"] = int(side)
-        if is_pos:
-            pos = max(pos, c)
-        else:
-            neg = max(neg, c)
-    return pos, neg, info
-
-
-PLATE_NAMES = {"number-plate", "number_plate", "numberplate", "license-plate", "license_plate", "licence-plate", "plate"}
-
-
-def find_plate(frame, bbox, min_conf=0.35):
-    """Number plate on one two-wheeler, from the rider model's own number-plate class. Returns
-    {"detected": bool, "conf": float|None, "box": [x1,y1,x2,y2]|None} in frame pixels, or None when the loaded model
-    has no plate class (stock PPE detector) - so "no plate" is never reported without a model able to see one."""
-    model = _load()
-    if not model or not _STATE["custom"] or not any(n in PLATE_NAMES for n in (_STATE["names"] or {}).values()):
-        return None
-    fh, fw = frame.shape[:2]
-    x1, y1, x2, y2 = bbox
-    bw, bh = x2 - x1, y2 - y1
-    cx1, cy1 = max(0, int(x1 - 0.1 * bw)), max(0, int(y1 - 0.1 * bh))
-    cx2, cy2 = min(fw, int(x2 + 0.1 * bw)), min(fh, int(y2 + 0.1 * bh))
-    if cx2 - cx1 < 24 or cy2 - cy1 < 24:
-        return {"detected": False, "conf": None, "box": None}
-    crop = frame[cy1:cy2, cx1:cx2]
-    with _LOCK, gated():
-        r = model.predict(crop, imgsz=640, conf=min_conf, verbose=False)[0]
-    best = None
-    for b in (r.boxes if r.boxes is not None else []):
-        if _STATE["names"].get(int(b.cls), "") in PLATE_NAMES and (best is None or float(b.conf) > best[1]):
-            best = (b.xyxy[0].tolist(), float(b.conf))
-    if best is None:
-        return {"detected": False, "conf": None, "box": None}
-    bx = best[0]
-    return {"detected": True, "conf": round(best[1], 3), "box": [round(cx1 + bx[0], 1), round(cy1 + bx[1], 1), round(cx1 + bx[2], 1), round(cy1 + bx[3], 1)]}
-
-
-def view_verdict(pos, neg, hmin, nmin):
-    if pos >= hmin and pos > neg:
-        return HELMET
-    if neg >= nmin and pos < 0.25:
-        return MISSING
-    return UNCERTAIN
-
-
-def _custom_expected():
-    from pathlib import Path
-    return _STATE["custom"] if _STATE["tried"] else Path(CUSTOM).is_file()
-
-
-def head_crop(frame, pbox, mx=0.5):
-    """Copy of the part of the frame to judge, or None when too small. Stock PPE detector: only the band that can hold the
-    head (top of the person box). Rider helmet model (trained on whole riders on their bike): the whole rider with a small
-    margin, which is the scale it was trained at. Cut out at once so a queued job does not keep the whole frame alive."""
-    fh, fw = frame.shape[:2]
-    x1, y1, x2, y2 = pbox
-    bw, bh = x2 - x1, y2 - y1
-    if _custom_expected():
-        cx1, cx2 = max(0, int(x1 - mx * bw)), min(fw, int(x2 + mx * bw))      # side margin = scene context the model was trained with
-        cy1, cy2 = max(0, int(y1 - 0.10 * bh)), min(fh, int(y2 + 0.05 * bh))
-        if cx2 - cx1 < 24 or cy2 - cy1 < 24:
-            return None
-        return frame[cy1:cy2, cx1:cx2].copy()
-    cx1, cx2 = max(0, int(x1 - 0.15 * bw)), min(fw, int(x2 + 0.15 * bw))
-    cy1, cy2 = max(0, int(y1 + HEAD_BAND[0] * bh)), min(fh, int(y1 + HEAD_BAND[1] * bh))
-    if cx2 - cx1 < 12 or cy2 - cy1 < 12:
-        return None
-    return frame[cy1:cy2, cx1:cx2].copy()
+def _head_of(box, x, y):
+    """Is (x, y) where the head of the person in `box` is (its upper 40 %, a little above it)?"""
+    x1, y1, x2, y2 = box
+    return x1 <= x <= x2 and y1 - 0.1 * (y2 - y1) <= y <= y1 + 0.4 * (y2 - y1)
 
 
 def bike_rider_box(vbox, fh, fw, up=0.7):
     """Stand-in rider box when no person was linked to a two-wheeler: the bike box stretched upward over where the
-    rider's head and body are. Only used with the rider model, which was trained on a whole rider on a bike and finds
-    the head itself - so a rider the person detector missed (small, seen from behind) is still judged."""
+    rider's head and body are, so a rider the person detector missed (small, blurred, seen from behind) is still judged."""
     x1, y1, x2, y2 = vbox
     return [max(0.0, x1), max(0.0, y1 - up * (y2 - y1)), min(float(fw), x2), min(float(fh), y2)]
 
 
-def judge_rider(frame, pbox, hmin=0.6, nmin=0.6, classify=None, heads=None):
-    """One frame, one rider. `classify` / `heads` can be replaced (tests, custom pipelines)."""
-    top = head_crop(frame, pbox)
-    if top is None:
-        return {"verdict": UNCERTAIN, "helmetConf": 0.0, "noHelmetConf": 0.0, "views": 0, "reason": "rider too small to judge", "source": None}
-    return judge_crop(top, hmin, nmin, classify, heads)
+def rider_zone(bike, riders, fh, fw):
+    """Box holding the two-wheeler and everybody on it (frame pixels): its box joined with the boxes of the persons linked
+    to it; nobody linked: the bike box stretched upward (bike_rider_box)."""
+    boxes = [list(bike)] + [list(r) for r in riders] if riders else [bike_rider_box(bike, fh, fw)]
+    return [max(0.0, min(b[0] for b in boxes)), max(0.0, min(b[1] for b in boxes)),
+            min(float(fw), max(b[2] for b in boxes)), min(float(fh), max(b[3] for b in boxes))]
 
 
-def _view(name, res):
-    """Normalise a classify() result: (pos, neg) from older callers / tests, or (pos, neg, info)."""
-    pos, neg = float(res[0]), float(res[1])
-    info = dict(res[2]) if len(res) > 2 and res[2] else {"heads": int(pos > 0 or neg > 0), "tiny": 0, "headPx": None}
-    return (name, pos, neg, info)
+def _sharpness(gray):
+    """0..1: variance of the Laplacian on a 96 px tall copy (independent of the size), squashed."""
+    if gray.size == 0 or gray.shape[0] < 4 or gray.shape[1] < 4:
+        return 0.0
+    s = 96.0 / gray.shape[0]
+    g = cv2.resize(gray, (max(8, int(gray.shape[1] * s)), 96), interpolation=cv2.INTER_AREA)
+    v = float(cv2.Laplacian(g, cv2.CV_32F).var())
+    return v / (v + 60.0)
 
 
-def judge_crop(top, hmin=0.6, nmin=0.6, classify=None, heads=None, bike_area=False, min_head_px=MIN_HEAD_PX):
-    """Judge the head region of one rider (see head_crop). `bike_area=True` means the crop is the two-wheeler's own
-    area with no person linked to it (see bike_rider_box): if the rider model then finds no head at all, the frame
-    votes NO_RIDER (a two-wheeler without a visible rider) instead of UNCERTAIN."""
-    model = _load() if classify is None else True
+def make_view(frame, bike, riders=(), others=(), near=False, **meta):
+    """What the judge needs of ONE frame for ONE two-wheeler, cut out now so that a queued job does not keep the whole
+    frame alive. `bike` = the two-wheeler's box (all boxes the tracker has on it, joined), `riders` = boxes of the
+    persons linked to it, `others` = boxes of persons NOT on it whose heads must not count (riders of other bikes; with a
+    rider linked, also persons standing by), `near` = a person is close to it without being linked (blocks "vehicle
+    only"). `meta` (frame id, time) is carried into the evidence. None when the crop would be too small.
+    `quality` ranks the views of one two-wheeler for best-frame selection: the rider zone's height (pixels: a bigger rider,
+    a bigger head) times the sharpness of its upper half (where the heads are)."""
+    fh, fw = frame.shape[:2]
+    zone = rider_zone(bike, riders, fh, fw)
+    zw, zh = zone[2] - zone[0], zone[3] - zone[1]
+    x1, x2 = max(0, int(zone[0] - SIDE_MARGIN * zw)), min(fw, int(zone[2] + SIDE_MARGIN * zw))
+    y1, y2 = max(0, int(zone[1] - 0.15 * zh)), min(fh, int(zone[3] + 0.05 * zh))
+    if x2 - x1 < 24 or y2 - y1 < 24:
+        return None
+    crop = frame[y1:y2, x1:x2].copy()
+    top = crop[max(0, int(zone[1]) - y1):max(0, int(zone[1] + 0.5 * zh) - y1), max(0, int(zone[0]) - x1):max(0, int(zone[2]) - x1)]
+    sharp = _sharpness(cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)) if top.size else 0.0
+    return dict(meta, crop=crop, origin=(x1, y1), zone=[round(v, 1) for v in zone], bike=[round(float(v), 1) for v in bike],
+                riders=[list(r) for r in riders], others=[list(o) for o in others], near=bool(near or riders),
+                quality=round(zh * sharp, 1), sharpness=round(sharp, 3))
+
+
+# ------------------------------------------------------------------ one frame
+def judge_view(view, min_head_px=MIN_HEAD_PX, min_conf=HEAD_MIN_CONF, plate_conf=0.35, augment=False):
+    """Run the rider model on a view (make_view) -> the evidence of that frame (see `evidence`). `augment` = the model's
+    test-time augmentation (the crop also at 0.83 / 0.67 scale and mirrored, ~1.5x the time): kept for a two-wheeler the
+    plain pass has not decided - on the 17-12-2026 crossings it found the head on 3 of 8 riders (black full-face helmets,
+    a mask) the plain pass saw nothing on, with no wrong answer."""
+    model = _load()
     if not model:
-        return {"verdict": UNCERTAIN, "helmetConf": 0.0, "noHelmetConf": 0.0, "views": 0, "reason": "no helmet model available", "source": None}
-    custom = _STATE["custom"]
-    # head_crop adds a side margin of 1.0 x width for a bike area and 0.5 x width for a person: the object itself is the middle
-    # third / half of the crop, which bounds how wide its rider's head can be
-    ref_w = top.shape[1] * (1 / 3 if bike_area else 1 / 2)
-    classify = classify or (lambda crop: _classify(_STATE["model"], _STATE["names"], crop, 416, custom, min_head_px=min_head_px,
-                                                   ref_w=ref_w if crop is top else None))
-    heads = heads or _head_boxes
-    cx1 = cy1 = 0
-    views = [_view("body-top", classify(top))]
-    head_box = None
-    hs = [] if custom else heads(top)        # the rider model judges the whole rider in one pass; the stock model needs a second, tight view
-    if hs:
-        hx1, hy1, hx2, hy2, _c = max(hs, key=lambda h: h[4] - 0.001 * h[1])
-        pw, ph = 0.35 * (hx2 - hx1), 0.35 * (hy2 - hy1)
-        ax1, ay1 = max(0, int(hx1 - pw)), max(0, int(hy1 - ph))
-        ax2, ay2 = min(top.shape[1], int(hx2 + pw)), min(top.shape[0], int(hy2 + ph))
-        if ax2 - ax1 >= 10 and ay2 - ay1 >= 10:
-            head_box = [cx1 + hx1, cy1 + hy1, cx1 + hx2, cy1 + hy2]
-            views.append(_view("head", classify(top[ay1:ay2, ax1:ax2])))
-    kinds = [view_verdict(p, n, hmin, nmin) for _name, p, n, _i in views]
-    n_heads = sum(i.get("heads", 0) for *_x, i in views)
-    n_tiny = sum(i.get("tiny", 0) for *_x, i in views)
-    n_foreign = sum(i.get("foreign", 0) for *_x, i in views)
-    if HELMET in kinds and MISSING not in kinds:
-        verdict, reason = HELMET, "helmet evidence"
-    elif custom and kinds.count(MISSING) >= 1 and HELMET not in kinds:
-        verdict, reason = MISSING, "custom model: no helmet"
-    elif kinds.count(MISSING) >= 2:
-        verdict, reason = MISSING, "no-helmet evidence in both views of the head"
-    elif HELMET in kinds and MISSING in kinds:
-        verdict, reason = UNCERTAIN, "conflicting views"
-    elif n_heads == 0 and n_tiny > 0:
-        verdict, reason = UNCERTAIN, "head too small to judge"
-    elif n_heads == 0 and n_foreign > 0:
-        verdict, reason = UNCERTAIN, "head seen near, not on, the two-wheeler"
-    elif n_heads == 0 and custom and bike_area:
-        verdict, reason = NO_RIDER, "no rider head found on the two-wheeler"
-    elif n_heads == 0:
-        verdict, reason = UNCERTAIN, "head not visible"
-    else:
-        verdict, reason = UNCERTAIN, "weak or single-view evidence"
-    return {"verdict": verdict, "helmetConf": round(max(p for _n, p, _m, _i in views), 3), "noHelmetConf": round(max(m for _n, _p, m, _i in views), 3),
-            "views": len(views), "reason": reason, "source": "custom" if custom else "stock", "headBox": head_box,
-            "headPx": max((i.get("headPx") or 0) for *_x, i in views) or None}
+        return dict(_meta(view), verdict=UNCERTAIN, reason="no helmet model available", heads=[], plate=None,
+                    tiny=0, weak=0, ambiguous=0, foreign=0, seen=0, augmented=False)
+    with _LOCK, gated():
+        r = model.predict(view["crop"], imgsz=640, conf=RAW_CONF, augment=bool(augment), verbose=False)[0]
+    names = _STATE["names"]
+    dets = [(names.get(int(b.cls), ""), float(b.conf), [float(v) for v in b.xyxy[0]]) for b in (r.boxes if r.boxes is not None else [])]
+    return dict(evidence(dets, view, min_head_px, min_conf, plate_conf, plate_class=any(n in PLATE_NAMES for n in names.values())),
+                augmented=bool(augment))
 
 
-def decide(votes, min_missing=3, min_helmet=2, min_no_rider=3):
-    """Combine per-frame verdicts of one rider. A single MISSING frame never decides; any confident HELMET frame
-    keeps the rider from being called MISSING. NO_RIDER (a two-wheeler whose area never showed a head) needs
-    `min_no_rider` frames that all agree - one frame with a head, however unclear, keeps the case UNCERTAIN."""
-    h, m, nr = votes.count(HELMET), votes.count(MISSING), votes.count(NO_RIDER)
-    if h >= min_helmet and h > m:
-        return HELMET
-    if m >= min_missing and h == 0:
-        return MISSING
-    if nr >= min_no_rider and nr == len(votes):
-        return NO_RIDER
-    return UNCERTAIN
+def _meta(view):
+    return {k: v for k, v in view.items() if k not in ("crop", "riders", "others")}
 
 
-class RiderHistory:
-    """Rolling per-frame verdicts of one rider (keyed by the rider's position on its two-wheeler, not by person id,
-    so a person id switch does not lose the evidence). Crops of the approach are kept in `pending` (the last few) until
-    judged: the judge thread takes them when it has time, and whatever is still waiting when the two-wheeler crosses is
-    judged at the crossing - so a fast bike on a slow CPU still gets several votes instead of one."""
-    KEEP = 4
-
-    def __init__(self, n=8):
-        self.votes = deque(maxlen=n)
-        self.pending = deque(maxlen=self.KEEP)       # (crop, bike_area) not yet judged; oldest dropped when full
-        self.last = None
-
-    def add(self, ev):
-        self.votes.append(ev["verdict"])
-        self.last = ev
-
-    def queue(self, top, bike_area=False):
-        self.pending.append((top, bool(bike_area)))
-
-    def judge_pending(self, hmin=0.6, nmin=0.6, limit=None, min_head_px=MIN_HEAD_PX):
-        """Judge up to `limit` (default: all) waiting crops, oldest first. Returns how many were judged."""
-        n = 0
-        while self.pending and (limit is None or n < limit):
-            try:
-                top, ba = self.pending.popleft()
-            except IndexError:
+def evidence(dets, view, min_head_px=MIN_HEAD_PX, min_conf=HEAD_MIN_CONF, plate_conf=0.35, plate_class=True):
+    """Detections of the rider model on a view's crop -> evidence of that frame:
+    heads   = usable heads [{"verdict": HELMET | MISSING, "conf", "helmetConf", "noHelmetConf", "box", "px", "rel"}]
+              (`rel` = centre relative to the bike box, used to follow a rider from frame to frame)
+    tiny / weak / ambiguous / foreign = heads on the rider zone that are not evidence (too small, below headMinConf, both
+              classes alike, wider than a head can be); seen = any head detection anywhere in the crop
+    verdict = MISSING (a head without helmet) / HELMET (every head with one) / NO_RIDER (no head at all and nobody near)
+              / UNCERTAIN, with its reason; plate = best number plate on the bike, None when the model has no plate class."""
+    ox, oy = view["origin"]
+    zx1, zy1, zx2, zy2 = view["zone"]
+    bx1, by1, bx2, by2 = view["bike"]
+    zw, zh = max(1.0, zx2 - zx1), max(1.0, zy2 - zy1)
+    bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+    own, others = view.get("riders") or [], view.get("others") or []
+    out = dict(_meta(view), heads=[], plate=None, tiny=0, weak=0, ambiguous=0, foreign=0, seen=0)
+    cands = []
+    best_plate = None
+    for name, conf, b in dets:
+        x1, y1, x2, y2 = b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        if name in PLATE_NAMES:
+            if conf >= plate_conf and bx1 - 0.1 * bw <= cx <= bx2 + 0.1 * bw and by1 <= cy <= by2 + 0.1 * bh \
+                    and (best_plate is None or conf > best_plate[0]):
+                best_plate = (conf, [x1, y1, x2, y2])
+            continue
+        pos, neg = name in POSITIVE, name in NEGATIVE
+        if not (pos or neg):
+            continue
+        out["seen"] += 1
+        # where a rider's head can be: over the rider zone, from a little above it down to the middle of the bike
+        if not (zx1 - 0.1 * zw <= cx <= zx2 + 0.1 * zw and zy1 - 0.15 * zh <= cy <= by1 + 0.5 * bh):
+            continue
+        if any(_head_of(o, cx, cy) for o in others) and not any(_head_of(r, cx, cy) for r in own):
+            continue                                       # the head of someone who is not on this bike
+        side = min(x2 - x1, y2 - y1)
+        if side < min_head_px:
+            out["tiny"] += 1
+            continue
+        if x2 - x1 > MAX_HEAD_FRAC * zw:
+            out["foreign"] += 1
+            continue
+        box = [x1, y1, x2, y2]
+        for c in cands:                                    # the same head reported twice (helmet and no-helmet, or two boxes)
+            if _iou(c["box"], box) >= 0.3 or (c["box"][0] <= cx <= c["box"][2] and c["box"][1] <= cy <= c["box"][3]):
+                if conf > max(c["h"], c["n"]):
+                    c["box"] = box
+                c["h" if pos else "n"] = max(c["h" if pos else "n"], conf)
                 break
-            self.add(judge_crop(top, hmin, nmin, bike_area=ba, min_head_px=min_head_px))
-            n += 1
-        return n
+        else:
+            cands.append({"box": box, "h": conf if pos else 0.0, "n": conf if neg else 0.0})
+    for c in cands:
+        conf, other = max(c["h"], c["n"]), min(c["h"], c["n"])
+        if other > 0 and conf - other < AMBIGUOUS:
+            out["ambiguous"] += 1
+            continue
+        if conf < min_conf:
+            out["weak"] += 1
+            continue
+        x1, y1, x2, y2 = c["box"]
+        out["heads"].append({"verdict": HELMET if c["h"] >= c["n"] else MISSING, "conf": round(conf, 3), "helmetConf": round(c["h"], 3),
+                             "noHelmetConf": round(c["n"], 3), "box": [round(v, 1) for v in c["box"]], "px": int(min(x2 - x1, y2 - y1)),
+                             "rel": (round(((x1 + x2) / 2 - (bx1 + bx2) / 2) / bw, 3), round(((y1 + y2) / 2 - by1) / bh, 3))})
+    if plate_class:
+        out["plate"] = ({"detected": True, "conf": round(best_plate[0], 3), "box": [round(v, 1) for v in best_plate[1]]} if best_plate
+                        else {"detected": False, "conf": None, "box": None})
+    heads = out["heads"]
+    if any(hd["verdict"] == MISSING for hd in heads):
+        out.update(verdict=MISSING, reason="rider without helmet")
+    elif heads:
+        out.update(verdict=HELMET, reason="helmet on every rider seen")
+    elif out["tiny"]:
+        out.update(verdict=UNCERTAIN, reason="head too small to judge")
+    elif out["ambiguous"]:
+        out.update(verdict=UNCERTAIN, reason="head unclear (helmet and no-helmet score alike)")
+    elif out["weak"]:
+        out.update(verdict=UNCERTAIN, reason="head unclear (low confidence)")
+    elif out["foreign"]:
+        out.update(verdict=UNCERTAIN, reason="head seen near, not on, the two-wheeler")
+    elif out["near"] or out["seen"]:
+        out.update(verdict=UNCERTAIN, reason="head not visible")
+    else:
+        out.update(verdict=NO_RIDER, reason="no rider found on the two-wheeler")
+    return out
 
-    def verdict(self, **kw):
-        return decide(list(self.votes), **kw)
+
+# ------------------------------------------------------------------ several frames
+def _riders(evs):
+    """Follow the heads of one two-wheeler from frame to frame by their place on the bike (relative to the bike box; a head
+    joins the nearest rider within 0.35 bike sizes not already taken in that frame): rider and pillion keep their places, so
+    each gets its own evidence. -> per rider {"h", "m": summed helmet / no-helmet confidence, "frames", "best", "bestH",
+    "bestM", "px", "rel"}."""
+    slots = []
+    for e in sorted(evs, key=lambda e: (e.get("t") or 0.0, e.get("fid") or 0)):
+        used = set()
+        for hd in sorted(e["heads"], key=lambda hd: -hd["conf"]):
+            rx, ry = hd["rel"]
+            free = [(math.hypot(rx - s["rel"][0], ry - s["rel"][1]), i) for i, s in enumerate(slots) if i not in used]
+            d, i = min(free) if free else (None, None)
+            if d is None or d > 0.35:
+                slots.append({"rel": (rx, ry), "h": 0.0, "m": 0.0, "frames": 0, "best": 0.0, "bestH": 0.0, "bestM": 0.0, "px": 0})
+                i = len(slots) - 1
+            s = slots[i]
+            used.add(i)
+            s["rel"] = ((s["rel"][0] * s["frames"] + rx) / (s["frames"] + 1), (s["rel"][1] * s["frames"] + ry) / (s["frames"] + 1))
+            s["frames"] += 1
+            s["h" if hd["verdict"] == HELMET else "m"] += hd["conf"]
+            s["best"] = max(s["best"], hd["conf"])
+            s["bestH"], s["bestM"] = max(s["bestH"], hd["helmetConf"]), max(s["bestM"], hd["noHelmetConf"])
+            s["px"] = max(s["px"], hd["px"])
+    return slots
+
+
+def riders_summary(evs):
+    """Per rider seen on the two-wheeler (rider, pillion): frames with a usable head, summed helmet / no-helmet evidence,
+    best confidences and the largest head size - what the event and the alert report."""
+    return [{"frames": s["frames"], "helmetScore": round(s["h"], 3), "noHelmetScore": round(s["m"], 3), "helmetConf": round(s["bestH"], 3),
+             "noHelmetConf": round(s["bestM"], 3), "headPx": s["px"]} for s in _riders([e for e in evs if e])]
+
+
+def decide(evs, min_score=DECIDE_MIN_SCORE, min_no_rider=3):
+    """(verdict, reason) of one two-wheeler from the evidence of its judged frames (judge_view results, any order).
+    Each rider on its own: the answer with the larger summed confidence wins when it reaches `min_score` and holds
+    AGREEMENT of that rider's evidence. A rider seen in only one of several usable frames (a passer-by, a glimpse) does
+    not decide. MISSING when any rider is MISSING; HELMET when every rider who decides is HELMET and none contradicts
+    itself; NO_RIDER when at least `min_no_rider` frames, all of them, found nobody on the bike; else UNCERTAIN."""
+    evs = [e for e in evs if e]
+    usable = sum(1 for e in evs if e["heads"])
+    if usable:
+        need = 1 if usable == 1 else 2
+        decided, conflict, best = [], 0, 0.0
+        for s in _riders(evs):
+            best = max(best, s["best"])
+            if s["frames"] < need:
+                continue
+            win, w = (MISSING, s["m"]) if s["m"] > s["h"] else (HELMET, s["h"])
+            if w < min_score:
+                continue
+            if w < AGREEMENT * (s["h"] + s["m"]):
+                conflict += 1
+            else:
+                decided.append(win)
+        frames = f"{usable} frame{'s' if usable > 1 else ''}"
+        if MISSING in decided:
+            return MISSING, f"rider without helmet ({frames})"
+        if decided and not conflict:
+            return HELMET, f"helmet on every rider ({frames})"
+        if conflict:
+            return UNCERTAIN, "views of the head disagree"
+        return UNCERTAIN, f"helmet evidence too weak (best {best:.2f} in {frames})"
+    if not evs:
+        return UNCERTAIN, "rider not judged"
+    if len(evs) >= min_no_rider and all(e["verdict"] == NO_RIDER for e in evs):
+        return NO_RIDER, f"no rider found on the two-wheeler in {len(evs)} frames"
+    rest = [e["reason"] for e in evs if e["verdict"] != NO_RIDER]
+    if rest:
+        return UNCERTAIN, Counter(rest).most_common(1)[0][0]
+    return UNCERTAIN, f"nobody seen on the two-wheeler, but in only {len(evs)} frame{'s' if len(evs) > 1 else ''}"

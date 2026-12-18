@@ -96,13 +96,15 @@ def main():
     cv2.putText(pad, f"GREEN = highest accuracy: {g_n} labelled heads here, {g_r} confirmed right, {g_w} confirmed wrong, "
                      f"{g_n - g_r - g_w} left unverified  (precision {100 * g_r / max(1, g_r + g_w):.0f} %, verdict rate {100 * (g_r + g_w) / max(1, g_n):.0f} %)",
                 (16, 72), f, 0.6, (120, 255, 120), 2)
-    cv2.putText(pad, f"YELLOW = verdicts right but most riders unverified   RED = a wrong verdict occurred or heads < 28 px   GREY = no rider data yet",
+    cv2.putText(pad, "YELLOW = verdicts right but most riders unverified   RED = a wrong verdict occurred or heads < 28 px   GREY = no rider data yet",
                 (16, 102), f, 0.6, (200, 200, 200), 1)
     cv2.putText(pad, f"Whole picture: {r_n} heads, {r_r} confirmed right, {r_w} confirmed wrong, {r_n - r_r - r_w} unverified  "
                      f"(precision {100 * r_r / max(1, r_r + r_w):.0f} %, verdict rate {100 * (r_r + r_w) / max(1, r_n):.0f} %)   "
                      f"dots: green right / red wrong / white unverified", (16, 132), f, 0.6, (200, 200, 200), 1)
-    cv2.putText(pad, f"Data: labelled CAM-02 captures 2026-11-02..04, judged one frame at a time with the shipped rules (helmet >= {J['hmin']}, "
-                     f"no-helmet >= {J['nmin']}, head >= {J['minHeadPx']} px). Live crossings add the vote rules on top.",
+    rule = (f"head confidence >= {J['headMinConf']}" if "headMinConf" in J        # judge_site.py since 2026-12-18
+            else f"helmet >= {J.get('hmin')}, no-helmet >= {J.get('nmin')}")         # older judge_site.py results
+    cv2.putText(pad, f"Data: labelled CAM-02 captures 2026-11-02..04, judged one frame at a time with the shipped rules ({rule}, "
+                     f"head >= {J['minHeadPx']} px). Live crossings weigh several frames on top.",
                 (16, 162), f, 0.6, (200, 200, 200), 1)
     cv2.imwrite(a.out, np.vstack([out, pad]), [cv2.IMWRITE_JPEG_QUALITY, 92])
     json.dump({"weights": J.get("weights"), "cell": a.cell, "green": {"heads": g_n, "right": g_r, "wrong": g_w},

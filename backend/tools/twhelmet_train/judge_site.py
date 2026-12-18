@@ -3,11 +3,12 @@ head: does the judge confirm the right class, the wrong class, or leave it unver
 (box mAP on web photos is not), and it is per head position / size, which is what the camera-zone map is built from.
 
     AIV_TWHELMET_MODEL=<weights.pt> python3 judge_site.py --set <labelled dir> [--set ...] --raw <capture dir with the .json files> [--raw ...] \
-        --json out.json [--hmin 0.6 --nmin 0.6 --min-head 28]
+        --json out.json [--min-conf 0.35 --min-head 28]
 
 <labelled dir> = images/ + labels/ (YOLO: 0 bike, 1 helmet, 2 no-helmet). The .json next to each captured frame (riders linked to
-each two-wheeler) gives the crop the engine would have judged: the linked person box, or the two-wheeler's area stretched upward
-when no person was linked (judge.bike_rider_box) - exactly what the live module does at the line.
+each two-wheeler) gives the view the engine would have judged: the rider zone of the two-wheeler the head is on (its box joined
+with its linked riders; nobody linked: the bike stretched upward, judge.bike_rider_box) - what the live module judges per frame.
+The labelled head's verdict is the judged head it falls in (plain pass, headMinConf); none = unverified with the frame's reason.
 Output: one record per labelled head (label, verdict, confidences, headPx, centre, size, day, crop kind) and summary tables."""
 import argparse
 import collections
@@ -35,9 +36,8 @@ def main():
     ap.add_argument("--set", action="append", required=True)
     ap.add_argument("--raw", action="append", required=True)
     ap.add_argument("--json", required=True)
-    ap.add_argument("--hmin", type=float, default=0.6)
-    ap.add_argument("--nmin", type=float, default=0.6)
-    ap.add_argument("--min-head", type=int, default=28)
+    ap.add_argument("--min-conf", type=float, default=jd.HEAD_MIN_CONF, help="headMinConf")
+    ap.add_argument("--min-head", type=int, default=jd.MIN_HEAD_PX)
     a = ap.parse_args()
     metas = {}
     for r in a.raw:
@@ -59,25 +59,28 @@ def main():
             m = metas.get(base, {"twoWheelers": []})
             for c, cx, cy, w, h in heads:
                 x, y, hw, hh = cx * fw, cy * fh, w * fw, h * fh
-                pbox, kind, bike_area, bike = None, None, False, None
-                # the engine judges the person linked to the two-wheeler; a head in the top 40 % of a person box belongs to it
+                kind, bike, riders = None, None, []
+                # the two-wheeler the head is on: the one a linked rider's head area (top 40 % of the person box) holds it for,
+                # else the one whose box stretched upward holds it
                 for t in m["twoWheelers"]:
                     for p in t.get("riders", []):
                         px1, py1, px2, py2 = p["box"]
                         if px1 <= x <= px2 and py1 - 0.1 * (py2 - py1) <= y <= py1 + 0.4 * (py2 - py1):
-                            pbox, kind, bike = p["box"], "person", t["box"]
-                if pbox is None:
+                            kind, bike, riders = "person", t["box"], [r["box"] for r in t.get("riders", [])]
+                if bike is None:
                     for t in m["twoWheelers"]:
                         if centre_in(t["box"], x, y, up=1.0):
-                            pbox, kind, bike_area, bike = jd.bike_rider_box(t["box"], fh, fw), "bike-area", True, t["box"]
-                if pbox is None:                                   # no capture metadata: a stand-in rider box around the head
-                    pbox, kind = [x - 2.5 * hw, y - 0.8 * hh, x + 2.5 * hw, y + 6 * hh], "synthetic"
-                    pbox = [max(0, pbox[0]), max(0, pbox[1]), min(fw, pbox[2]), min(fh, pbox[3])]
-                top = jd.head_crop(img, pbox, mx=1.0 if bike_area else 0.5)
-                if top is None:
-                    res = {"verdict": jd.UNCERTAIN, "helmetConf": 0, "noHelmetConf": 0, "reason": "rider too small to judge", "headPx": None}
+                            kind, bike, riders = "bike-area", t["box"], [r["box"] for r in t.get("riders", [])]
+                if bike is None:                                   # no capture metadata: a stand-in two-wheeler below the head
+                    kind = "synthetic"
+                    bike = [max(0.0, x - 2.0 * hw), min(float(fh), y + 1.5 * hh), min(float(fw), x + 2.0 * hw), min(float(fh), y + 7 * hh)]
+                view = jd.make_view(img, bike, riders)
+                ev = jd.judge_view(view, min_head_px=a.min_head, min_conf=a.min_conf) if view is not None else None
+                hd = next((hd for hd in (ev or {}).get("heads", []) if hd["box"][0] <= x <= hd["box"][2] and hd["box"][1] <= y <= hd["box"][3]), None)
+                if hd is not None:
+                    res = {"verdict": hd["verdict"], "helmetConf": hd["helmetConf"], "noHelmetConf": hd["noHelmetConf"], "reason": "head judged", "headPx": hd["px"]}
                 else:
-                    res = jd.judge_crop(top, a.hmin, a.nmin, bike_area=bike_area, min_head_px=a.min_head)
+                    res = {"verdict": jd.UNCERTAIN, "helmetConf": 0, "noHelmetConf": 0, "reason": ev["reason"] if ev else "rider too small to judge", "headPx": None}
                 recs.append({"frame": base, "day": base.split("_")[1] if "_" in base else "", "label": CLS[c], "verdict": res["verdict"],
                              "helmetConf": res["helmetConf"], "noHelmetConf": res["noHelmetConf"], "reason": res["reason"],
                              "headPx": res.get("headPx"), "cx": round(x), "cy": round(y), "w": round(hw), "h": round(hh), "crop": kind,
@@ -106,7 +109,7 @@ def main():
         rows = [r for r in recs if lo <= min(r["w"], r["h"]) < hi]
         if rows:
             summary[f"head {lo}-{hi} px"] = table(rows)
-    json.dump({"weights": os.environ.get("AIV_TWHELMET_MODEL") or jd.CUSTOM, "hmin": a.hmin, "nmin": a.nmin, "minHeadPx": a.min_head,
+    json.dump({"weights": os.environ.get("AIV_TWHELMET_MODEL") or jd.CUSTOM, "headMinConf": a.min_conf, "minHeadPx": a.min_head,
                "heads": len(recs), "summary": summary, "records": recs}, open(a.json, "w"), indent=1)
     for k, v in summary.items():
         print(k, json.dumps(v))

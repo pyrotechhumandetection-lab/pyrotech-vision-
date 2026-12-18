@@ -81,16 +81,18 @@ To go back to in_v2: `AIV_TWHELMET_MODEL=.../rider_helmet_v2.pt` or rename the f
 Roboflow Universe set "Helmet and Number Plate Detection for Motorbike Safety" (CC BY 4.0). To go back: `AIV_TWHELMET_MODEL=.../rider_helmet_v0.pt`
 or rename the files.
 
-How it is used: the COCO detector still finds and tracks the two-wheelers (NPU). At the line, each rider (person box + small margin)
-goes through this model in one pass; a `helmet` / `no-helmet` box in the upper 60 % of that crop and at least 28 px (setting minHeadPx) gives the
-verdict (one clear view is enough, the vote rules still apply: 2 helmet frames, 3 no-helmet frames with no helmet frame). A two-wheeler
-with no person linked or nearby is judged by its own area; if no head is found there in 3 or more frames and the bike hardly moved
-(at most 1.5 bike-lengths), the crossing is "Vehicle only" (category "Only Vehicle Detected"); a bike that travelled further with no
-rider seen stays "unverified". `number-plate` is searched on the two-wheeler's box at the crossing and recorded as
-`plate` in the event and alert (`detectPlate`, `plateMinConf` in the module settings; "not visible" is reported only because
-this model can see plates). Remove the file to fall back to the stock PPE detector below. The PPE module is not touched.
+How it is used (since 2026-12-18, details in docs/line-crossing.md "Helmet decision"): the COCO detector still finds and tracks the
+two-wheelers (NPU). On the approach to the line, each two-wheeler's rider zone (its box joined with every person linked to it, + 60 %
+side margin) goes through this model in one pass per frame: every rider's head and the number plate at once. Heads over the rider
+zone, at least 28 px (minHeadPx) and at least 0.35 confident (headMinConf) are weighed over the judged frames, rider and pillion
+separately (decideMinScore 0.5); the verdict is usually ready before the line, otherwise the best waiting frames and, last, the
+crossing frame with the model's test-time augmentation are judged at the line. "Vehicle only" needs no head and no person in every
+judged frame AND a two-wheeler that does not move (vehicleOnlyMaxSpeed). The plate is recorded as `plate` in the event and alert
+(`detectPlate`, `plateMinConf`; "not visible" is reported only because this model can see plates). Without this file the module
+counts two-wheelers and reports every crossing "unverified": the stock PPE detector below is no longer used as a stand-in. The PPE
+module is not touched.
 
-Previously (stock detector only) the module used:
+History - before rider_helmet.pt existed (stock detector only, removed from the module 2026-12-18) the module used:
 
 | Purpose | Model | Note |
 |---|---|---|

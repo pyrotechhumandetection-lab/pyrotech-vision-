@@ -25,25 +25,49 @@ import numpy as np
 
 from backend import config
 from backend.detection.crossing import judge as helmet_judge
-from backend.detection.crossing.geometry import CrossingTracker, Line, IN, OUT
+from backend.detection.crossing.geometry import CrossingTracker, Line, IN
 from backend.runtime import gated, name_thread
 
 log = logging.getLogger("aivision.crossing")
 
-CROSS_MODULES = ("twhelmet", "pcross")
 COCO = {"person": 0, "bicycle": 1, "motorcycle": 3}
 COLORS = {"twhelmet": (255, 170, 0), "pcross": (0, 200, 255)}          # BGR line colours (blue-ish / amber)
-VERDICT_BGR = {helmet_judge.HELMET: (60, 170, 60), helmet_judge.MISSING: (40, 40, 230), helmet_judge.UNCERTAIN: (0, 191, 255),
+# zone marking of a judged two-wheeler: GREEN = helmet (compliant), RED = helmet missing (violation), amber = not verified,
+# grey = vehicle only
+VERDICT_BGR = {helmet_judge.HELMET: (0, 200, 0), helmet_judge.MISSING: (0, 0, 255), helmet_judge.UNCERTAIN: (0, 191, 255),
                helmet_judge.NO_RIDER: (200, 200, 200)}
 # the three classes a crossing is sorted into when the evidence is sufficient (None = left unverified, no alert)
 CATEGORY = {helmet_judge.HELMET: "Helmet Detected", helmet_judge.MISSING: "Helmet Not Detected", helmet_judge.NO_RIDER: "Only Vehicle Detected"}
 FLASH_SEC = 1.5
 MAX_AGE_SEC = 1.0
 RECENT_KEEP = 60
+FINAL_VIEWS = 2                 # views of the approach still waiting that are judged at the crossing when the approach did not decide
+DUP_IOU, DUP_INSIDE = 0.45, 0.8  # two two-wheeler boxes this alike in ONE frame are one two-wheeler with two track ids
 
 
 def now_iso(ts=None):
     return datetime.fromtimestamp(ts or time.time()).astimezone().isoformat(timespec="milliseconds")
+
+
+ZONE_TAG = {helmet_judge.HELMET: "HELMET", helmet_judge.MISSING: "NO HELMET", helmet_judge.UNCERTAIN: "NOT VERIFIED",
+            helmet_judge.NO_RIDER: "VEHICLE ONLY"}
+
+
+def _zone_mark(img, box, color, tag=None, thick=3, alpha=0.25):
+    """Zone of a judged two-wheeler (bike and riders): translucent fill + outline in the verdict colour, tag on top."""
+    ih, iw = img.shape[:2]
+    x1, y1, x2, y2 = max(0, int(box[0])), max(0, int(box[1])), min(iw, int(box[2])), min(ih, int(box[3]))
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return
+    roi = img[y1:y2, x1:x2]
+    cv2.addWeighted(roi, 1.0 - alpha, np.full_like(roi, color), alpha, 0, dst=roi)
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, thick, cv2.LINE_AA)
+    if tag:
+        scale = max(0.5, (x2 - x1) / 420)
+        (tw, th), _b = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        ty = y1 - 6 if y1 - th - 10 >= 0 else y1 + th + 6
+        cv2.rectangle(img, (x1, ty - th - 4), (min(iw, x1 + tw + 8), ty + 4), color, -1)
+        cv2.putText(img, tag, (x1 + 4, ty), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255) if color != (200, 200, 200) else (0, 0, 0), 2, cv2.LINE_AA)
 
 
 def on_two_wheeler(pbox, vbox):
@@ -77,6 +101,116 @@ def associate_riders(persons, vehicles, max_riders=3):
         if best is not None:
             out.setdefault(best, []).append((best_s, pi))
     return {vi: [pi for _s, pi in sorted(lst, reverse=True)[:max_riders]] for vi, lst in out.items()}
+
+
+def same_vehicle(a, b):
+    """Two two-wheeler boxes of ONE frame on the same two-wheeler: the detector sometimes boxes a bike twice (the bike alone and
+    the bike with its rider, or its front half) and the tracker keeps both ids (snapshots 2026-12-17 20:08:52 and 20:32:30:
+    IoU 0.61 and 0.66; the second id crossed 0.25 s after the first and was reported "vehicle only")."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    i = ix * iy
+    aa, ab = (a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])
+    if i <= 0 or aa <= 0 or ab <= 0:
+        return False
+    small, big = min(aa, ab), max(aa, ab)
+    return i / (aa + ab - i) >= DUP_IOU or (i / small >= DUP_INSIDE and small >= 0.3 * big)   # a far bike behind is much smaller
+
+
+def group_two_wheelers(boxes):
+    """Indices of one frame's two-wheeler boxes grouped by physical two-wheeler (same_vehicle, transitively)."""
+    parent = list(range(len(boxes)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            if same_vehicle(boxes[i], boxes[j]):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(len(boxes)):
+        groups.setdefault(root(i), []).append(i)
+    return list(groups.values())
+
+
+class _Vehicle:
+    """Helmet evidence of ONE two-wheeler, shared by every track id the tracker gave it. Views of its approach wait in
+    `pending` (only the best few by quality: bigger and sharper first); the judge thread judges the best one when it has
+    time and `verdict` is decided again after every judged frame, so the answer is usually ready before the line. Nothing
+    is collected after the crossing."""
+    KEEP = 4                                    # views waiting to be judged
+    MAX_FRAMES = 8                              # judged frames kept
+    SATURATED = 4                               # this many clear, agreeing frames in a row: no more views needed
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = []
+        self.frames = deque(maxlen=self.MAX_FRAMES)
+        self.verdict = (helmet_judge.UNCERTAIN, "rider not judged")
+        self.crossed_at = None                  # capture time of its crossing
+        self.path = deque(maxlen=40)            # (t, x, y, size) of its bottom centre, for its speed
+        self.near = False                       # a person was linked to it or close to it in some frame
+        self.last_seen = 0.0
+
+    def offer(self, view):
+        with self.lock:
+            self.pending.append(view)
+            self.pending.sort(key=lambda v: -v["quality"])
+            del self.pending[self.KEEP:]
+
+    def undecided(self):
+        return self.verdict[0] not in (helmet_judge.HELMET, helmet_judge.MISSING)
+
+    def saturated(self):
+        """Decided, and its last SATURATED judged frames all say so clearly (>= 0.6): more frames of this two-wheeler would not
+        change the answer, so the judge's time goes to the others (simulated approach: 18 frames judged for a rider decided
+        after the first)."""
+        v = self.verdict[0]
+        with self.lock:
+            last = list(self.frames)[-self.SATURATED:]
+        return v in (helmet_judge.HELMET, helmet_judge.MISSING) and len(last) == self.SATURATED and \
+            all(e["verdict"] == v and min(hd["conf"] for hd in e["heads"]) >= 0.6 for e in last)
+
+    def judge(self, n, params, decide_kw, extra=None):
+        """Judge up to `n` waiting views, best first (plain pass). Then, only while still undecided, `extra` - the crossing
+        frame - with the model's test-time augmentation (judge_view `augment`): the last resort at the line. When the crossing
+        frame is the only frame of this two-wheeler ever judged, its plain pass comes first. Returns how many passes ran."""
+        done = 0
+        while done < n:
+            with self.lock:
+                view = self.pending.pop(0) if self.pending else None
+            if view is None:
+                break
+            self.add(helmet_judge.judge_view(view, **params), decide_kw)
+            done += 1
+        if extra is not None and self.undecided():
+            if not self.frames:
+                self.add(helmet_judge.judge_view(extra, **params), decide_kw)
+                done += 1
+            if self.undecided():
+                self.add(helmet_judge.judge_view(extra, augment=True, **params), decide_kw)
+                done += 1
+        return done
+
+    def add(self, ev, decide_kw):
+        with self.lock:
+            self.frames.append(ev)
+            self.verdict = helmet_judge.decide(list(self.frames), **decide_kw)
+
+    def evidence(self):
+        with self.lock:
+            return list(self.frames)
+
+    def speed(self, now):
+        """Bike lengths per second over its last second of track; None = too little track to tell."""
+        pts = [p for p in self.path if now - p[0] <= 1.0]
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 0.15:
+            return None
+        (t0, x0, y0, s0), (t1, x1, y1, s1) = pts[0], pts[-1]
+        return math.hypot(x1 - x0, y1 - y0) / max(1.0, (s0 + s1) / 2) / (t1 - t0)
 
 
 def load_model():
@@ -215,9 +349,8 @@ class _Module:
         self.flash = []                             # (t, tid, direction/verdict) for the live overlay
         self.ignored = 0
         self.last_event_at = None
-        self.riders = {}                            # twhelmet: vehicle tid -> {person tid -> RiderHistory}
-        self.held = {}                              # twhelmet: vehicle tid -> crossing waiting for more evidence (verdictGraceSec)
-        self.graced = {"decided": 0, "expired": 0}  # crossings held after the line: later confirmed / still unverified at the deadline
+        self.vehicles = {}                          # twhelmet: track id -> _Vehicle (several ids can share one two-wheeler)
+        self.decision = {"readyBeforeLine": 0, "judgedAtLine": 0, "duplicateTracks": 0}
         self.captured = {}                          # twhelmet dataset capture: vehicle tid -> [saved count, last frame id]
         self.dataset = {"frames": 0, "tracks": 0, "errors": 0, "dir": None}
         self.last_boxes = []
@@ -280,7 +413,7 @@ class CrossingEngine:
         self._rate_cap = None
         self.every_frame = False
         self.lock = threading.Condition()
-        self.job, self.busy = None, False
+        self.job = None
         self._seq, self._next, self.inflight = 0, 0, 0   # frame order: numbers are given when a worker takes a frame
         self.ready, self._gap_since = {}, None            # finished detections waiting for their turn in the tracker
         self._stop = threading.Event()
@@ -346,10 +479,6 @@ class CrossingEngine:
 
     def close(self):
         self._stop.set()
-        with self.lock:
-            mods = list(self.mods.values())
-        for mod in mods:
-            self._settle_held(mod, None, None, float("inf"), 0, force=True)      # a crossing held for more evidence is decided now
         self.judger.close()
         if self.saver is not None:
             self.saver.close()
@@ -426,8 +555,6 @@ class CrossingEngine:
                             self._gap_since = None
                             continue
                     self.lock.wait(0.1)
-                    self._settle_stalled()               # no frames coming: held crossings must not hang
-                self.busy = self.inflight > 0 or bool(self.ready)
             if item is None:
                 continue
             frame, captured_at, fid, raw, ms = item
@@ -437,17 +564,6 @@ class CrossingEngine:
                 self.m["errors"] += 1
                 self.m["lastError"] = repr(exc)
                 log.exception("line crossing analysis failed")
-
-    def _settle_stalled(self):
-        """Called while the tracker waits for frames (lock held): a crossing held for more evidence is decided once no frame
-        has arrived for its whole grace window - a stalled stream or a stopped camera must not leave events pending."""
-        last = self.m.get("lastDoneWall")
-        if last is None:
-            return
-        idle = time.time() - last
-        for mod in self.mods.values():
-            if mod.held and idle >= float(mod.cfg.get("verdictGraceSec", 0) or 0):
-                self._settle_held(mod, None, None, float("inf"), 0, force=True)
 
     # ------------------------------------------------------------ analysis
     def _zone(self, mods, w, h):
@@ -653,85 +769,116 @@ class CrossingEngine:
         return [i for i, b in enumerate(bikes) if b["conf"] >= conf and (b["cls"] == "motorcycle" or c.get("includeBicycles"))
                 and b["box"][3] - b["box"][1] >= float(c.get("minBoxFrac", 0.05)) * h]
 
+    @staticmethod
+    def _judge_params(c):
+        """(judge_view keywords, decide keywords) from the module settings."""
+        return (dict(min_head_px=int(c.get("minHeadPx", helmet_judge.MIN_HEAD_PX)), min_conf=float(c.get("headMinConf", helmet_judge.HEAD_MIN_CONF)),
+                     plate_conf=float(c.get("plateMinConf", 0.35))),
+                dict(min_score=float(c.get("decideMinScore", helmet_judge.DECIDE_MIN_SCORE)), min_no_rider=int(c.get("minNoRiderVotes", 3))))
+
+    @staticmethod
+    def rider_scene(members, bikes, persons, riders, linked, h, w):
+        """One physical two-wheeler (`members` = its boxes, indices into `bikes`) in one frame -> (its box: the member boxes
+        joined, boxes of the persons linked to it, boxes of persons whose heads must not count for it - riders of other bikes
+        and, once its own rider is known, persons standing by -, whether a person not linked to any bike is close to it)."""
+        box = [min(bikes[i]["box"][0] for i in members), min(bikes[i]["box"][1] for i in members),
+               max(bikes[i]["box"][2] for i in members), max(bikes[i]["box"][3] for i in members)]
+        on = [pi for i in members for pi in riders.get(i, [])]
+        rboxes = [persons[pi]["box"] for pi in on]
+        area = helmet_judge.bike_rider_box(box, h, w)
+        near = any(_inside_frac(persons[pi]["box"], area) >= 0.3 for pi in range(len(persons)) if pi not in linked)
+        others = [persons[pi]["box"] for pi in range(len(persons)) if pi not in on and (pi in linked or rboxes)]
+        return box, rboxes, others, near
+
+    @staticmethod
+    def _vehicle_for(mod, tids):
+        """The evidence of the two-wheeler that carries these track ids (one physical bike, see same_vehicle). A new id joins the
+        two-wheeler it was grouped with; two two-wheelers that already had evidence of their own are never merged (two bikes
+        that overlap in the picture for a moment) - None then, and that frame is not judged."""
+        known = {id(mod.vehicles[t]): mod.vehicles[t] for t in tids if t in mod.vehicles}
+        if len(known) > 1:
+            return None
+        ve = next(iter(known.values())) if known else _Vehicle()
+        for t in tids:
+            mod.vehicles.setdefault(t, ve)
+        return ve
+
     def _twhelmet(self, mod, tr, frame, persons, bikes, riders, captured_at, fid, w, h):
         c = mod.cfg
         use_idx = self._two_wheelers(mod, bikes, h)
         use = [bikes[i] for i in use_idx]
         line = Line.from_cfg(c)
-        hmin, nmin = float(c.get("helmetMinConf", 0.6)), float(c.get("noHelmetMinConf", 0.6))
-        mhp = int(c.get("minHeadPx", helmet_judge.MIN_HEAD_PX))
-        every = max(1, int(c.get("judgeEvery", 2)))
+        params, decide_kw = self._judge_params(c)
+        every = max(1, int(c.get("judgeEvery", 1)))
         budget = int(c.get("maxJudgePerFrame", 2))
-        # 1. evidence while a two-wheeler approaches / passes the line: head crops go to the judge thread (bounded, droppable)
-        for vi in use_idx:
-            v = bikes[vi]
-            if v["tid"] is None:
+        linked = {pi for lst in riders.values() for pi in lst}
+        # 1. one entry per physical two-wheeler (duplicate track ids joined) with the persons on it
+        seen, approach = {}, []
+        for g in group_two_wheelers([bikes[i]["box"] for i in use_idx]):
+            members = [use_idx[k] for k in g]
+            tids = [bikes[i]["tid"] for i in members if bikes[i]["tid"] is not None]
+            ve = self._vehicle_for(mod, tids) if tids else None
+            if ve is None:
                 continue
-            near = abs(line.signed(((v["box"][0] + v["box"][2]) / 2, v["box"][3]), w, h)) <= max(2.0 * (v["box"][3] - v["box"][1]), 0.25 * h)
-            near = near or v["tid"] in mod.held                 # crossing held for more evidence: keep judging it wherever it goes
-            hist = mod.riders.setdefault(v["tid"], {})
-            for key, _ptid, rbox in self._rider_items(riders.get(vi, []), persons, v, h, w):
-                rh = hist.setdefault(key, helmet_judge.RiderHistory())
-                if config.TWHELMET_COLLECT_MODE:
-                    continue                                                   # judge paused: collect frames only
-                if near and budget > 0 and (fid or 0) % every == 0:
-                    top = helmet_judge.head_crop(frame, rbox, 1.0 if str(key).startswith("bike-area") else 0.5)
-                    if top is not None:
-                        rh.queue(top, key == "bike-area")               # kept until judged: now by the judge thread, or at the crossing
-                        self.judger.submit_evidence(lambda rh=rh: rh.judge_pending(hmin, nmin, limit=1, min_head_px=mhp))
-                        budget -= 1
+            box, rboxes, others, near = self.rider_scene(members, bikes, persons, riders, linked, h, w)
+            ve.last_seen = captured_at
+            ve.path.append((captured_at, (box[0] + box[2]) / 2, box[3], max(box[2] - box[0], box[3] - box[1])))
+            ve.near = ve.near or bool(rboxes) or near
+            for t in tids:
+                seen[t] = (ve, box, rboxes, others, near)
+            # 2. evidence before the line: from where the two-wheeler is big enough to show a judgeable head until the line
+            if config.TWHELMET_COLLECT_MODE or ve.crossed_at is not None or line is None or ve.saturated():
+                continue
+            dist = abs(line.signed(((box[0] + box[2]) / 2, box[3]), w, h))
+            if box[3] - box[1] >= 3 * params["min_head_px"] and dist <= max(4.0 * (box[3] - box[1]), 0.4 * h):
+                approach.append((dist / max(1.0, box[3] - box[1]), ve, box, rboxes, others, near))
+        if (fid or 0) % every == 0:
+            for _d, ve, box, rboxes, others, near in sorted(approach, key=lambda a: a[0]):     # nearest to the line first
+                if budget <= 0:
+                    break
+                view = helmet_judge.make_view(frame, box, rboxes, others, near, fid=fid, t=captured_at)
+                if view is None:
+                    continue
+                ve.offer(view)                  # kept if among its best few: judged by the judge thread when free, or at the line
+                budget -= 1
+                self.judger.submit_evidence(lambda ve=ve: ve.crossed_at is None and ve.judge(1, params, decide_kw))
         events = tr.update(use, captured_at, fid)
-        boxes = []
+        boxes, zones = [], []
         for vi in use_idx:
             v = bikes[vi]
-            boxes.append((v["box"], f"{v['cls']} {v['tid']}" if v["tid"] is not None else v["cls"], (255, 170, 0), v["tid"]))
+            ent = seen.get(v["tid"])
+            verdict = ent[0].verdict[0] if ent else helmet_judge.UNCERTAIN
+            judged = verdict in (helmet_judge.HELMET, helmet_judge.MISSING)
+            boxes.append((v["box"], f"{v['cls']} {v['tid']}" + (" " + verdict if judged else "") if v["tid"] is not None else v["cls"],
+                          VERDICT_BGR[verdict] if judged else (255, 170, 0), v["tid"]))
+            if judged and not any(z[2] is ent[0] for z in zones):
+                zones.append((helmet_judge.rider_zone(ent[1], ent[2], h, w), verdict, ent[0]))
             for pi in riders.get(vi, []):
                 boxes.append((persons[pi]["box"], "rider", (200, 120, 40), None))
         mod.last_boxes = boxes
         if c.get("captureDataset") or config.TWHELMET_COLLECT_MODE:
             self._capture_dataset(mod, frame, bikes, use_idx, persons, riders, captured_at, fid, w, h)
         direction = c.get("direction", "both")
+        window = max(1.0, float(c.get("dedupeSec", 1.0)))
         for ev in events:
             if direction != "both" and ev["direction"] != direction:
                 mod.ignored += 1
                 continue
-            vi = next((i for i in use_idx if bikes[i]["tid"] == ev["tid"]), None)
-            hist = mod.riders.setdefault(ev["tid"], {})
-            jobs = []
-            if vi is not None:
-                for key, ptid, rbox in self._rider_items(riders.get(vi, []), persons, bikes[vi], h, w)[:3]:
-                    jobs.append((hist.setdefault(key, helmet_judge.RiderHistory()), ptid, list(rbox),
-                                 helmet_judge.head_crop(frame, rbox, 1.0 if str(key).startswith("bike-area") else 0.5), key == "bike-area"))
-            mod.flash.append((captured_at, ev["tid"], ev["direction"]))        # the box turns red at once; the verdict follows
+            ve, box, rboxes, others, near = seen.get(ev["tid"]) or (self._vehicle_for(mod, [ev["tid"]]) or _Vehicle(), ev["box"], [], [], False)
+            if ve.crossed_at is not None and captured_at - ve.crossed_at <= window:
+                mod.decision["duplicateTracks"] += 1         # a second track id of a two-wheeler that has just crossed: one crossing
+                continue
+            ve.crossed_at = captured_at
+            view = helmet_judge.make_view(frame, box, rboxes, others, near, fid=fid, t=captured_at)   # judged only if the approach did not decide
+            mod.flash.append((captured_at, ev["tid"], ev["direction"]))
             mod.flash = mod.flash[-8:]
-            ev.update(module="twhelmet", capturedAt=captured_at, frameShape=(h, w))
-            self.judger.submit_final(lambda ev=ev, jobs=jobs, boxes=list(boxes), frame=frame, mod=mod:
-                                     self._finalise_twhelmet(mod, ev, jobs, boxes, frame, (h, w), hmin, nmin))
-        if mod.held:
-            self._settle_held(mod, tr, {b["tid"] for b in use}, captured_at, fid, every=every)
-        for tid in [t for t in mod.riders if t not in {b["tid"] for b in bikes} and tr.tracks.get(t) is None and t not in mod.held]:
-            mod.riders.pop(tid, None)               # forget histories of two-wheelers the tracker has dropped
-        return {"boxes": boxes, "tracker": tr}
-
-    def _settle_held(self, mod, tr, present, captured_at, fid, every=1, force=False):
-        """Crossings waiting for more evidence (verdictGraceSec): decide at the deadline or when the two-wheeler is lost;
-        re-check a still-visible one every `every` frames so a verdict goes out as soon as the votes allow."""
-        with mod.lock:
-            items = list(mod.held.items())
-        for tid, hd in items:
-            lost = force or (tr is not None and tid not in present and tr.tracks.get(tid) is None)
-            due = captured_at >= hd["deadline"]
-            if lost or due:
-                with mod.lock:
-                    if mod.held.pop(tid, None) is None:
-                        continue
-                hd["ev"]["decidedAfterSec"] = round(max(0.0, min(captured_at, hd["deadline"]) - hd["ev"]["capturedAt"]), 2) if captured_at != float("inf") else hd["graceSec"]
-                self.judger.submit_final(lambda hd=hd: self._finalise_twhelmet(mod, hd["ev"], hd["jobs"], hd["boxes"], hd["frame"], hd["shape"],
-                                                                               hd["hmin"], hd["nmin"], final=True, held=hd))
-            elif tid in present and (fid or 0) % max(1, every) == 0:
-                hd["ev"]["decidedAfterSec"] = round(captured_at - hd["ev"]["capturedAt"], 2)
-                self.judger.submit_final(lambda hd=hd: self._finalise_twhelmet(mod, hd["ev"], hd["jobs"], hd["boxes"], hd["frame"], hd["shape"],
-                                                                               hd["hmin"], hd["nmin"], final=False, held=hd))
+            ev.update(module="twhelmet", capturedAt=captured_at, frameShape=(h, w), ridersLinked=len(rboxes),
+                      zone=[round(v, 1) for v in helmet_judge.rider_zone(box, rboxes, h, w)])
+            self.judger.submit_final(lambda ev=ev, ve=ve, view=view, boxes=list(boxes), frame=frame, mod=mod:
+                                     self._finalise_twhelmet(mod, ev, ve, view, boxes, frame, (h, w)))
+        for t in [t for t, ve in mod.vehicles.items() if tr.tracks.get(t) is None and captured_at - ve.last_seen > 3.0]:
+            mod.vehicles.pop(t, None)               # forget two-wheelers the tracker has dropped
+        return {"boxes": boxes, "zones": zones, "tracker": tr}
 
     def _capture_dataset(self, mod, frame, bikes, use_idx, persons, riders, captured_at, fid, w, h):
         """Dataset capture (setting captureDataset): save clean frames of every tracked two-wheeler, anywhere in the
@@ -797,120 +944,75 @@ class CrossingEngine:
         if not self.saver.submit(save):
             mod.dataset["errors"] += 1
 
-    @staticmethod
-    def _rider_items(rider_idx, persons, bike, h, w):
-        """[(history key, person id, box)] for one two-wheeler. With the rider model and no person linked to the bike, the
-        bike's own area (stretched upward) is judged instead, so a rider the person detector missed is not left unchecked.
-        Key "bike-area" = nobody seen anywhere near the bike (may vote NO_RIDER -> "vehicle only");
-        key "bike-area+person" = a person box overlaps that area but could not be linked as its rider (a crowd, a
-        pedestrian beside it, a rider half out of the picture): judged the same way, but never allowed to say "vehicle only"."""
-        out = []
-        for pi in rider_idx:
-            p = persons[pi]
-            out.append((p["tid"] if p["tid"] is not None else f"slot{pi}", p["tid"], list(p["box"])))
-        if not out and helmet_judge._custom_expected():
-            area = helmet_judge.bike_rider_box(bike["box"], h, w)
-            near = any(_inside_frac(p["box"], area) >= 0.3 for p in persons)
-            key = "bike-area+person" if near else "bike-area"
-            out.append((key, key, area))
-        return out
-
-    def _finalise_twhelmet(self, mod, ev, jobs, boxes, frame, shape, hmin, nmin, final=None, held=None):
-        """Judge thread: the crossing frame's own evidence + the votes of the approach -> verdict -> event.
-        verdictGraceSec > 0: an unverified crossing is not reported at once but HELD; the two-wheeler keeps being judged
-        after the line (where the picture is often sharper), the held crossing is re-checked while it is visible and decided
-        at the deadline or when the track is lost (`final` True) - with the crossing's own time, frame and snapshot.
-        `final` None = first pass at the line, False = re-check, True = last word.
-        Outcome of one crossing (ev["category"]): "Helmet Detected" when every rider found has helmet votes,
-        "Helmet Not Detected" when any rider has enough no-helmet votes and no helmet vote, "Only Vehicle Detected" when
-        no person was linked to the two-wheeler and the rider model found no head in its area on several frames,
-        else unverified (category None): rider or head too small, hidden, conflicting or too few frames."""
+    def _vehicle_only(self, mod, ev, ve):
+        """"Vehicle only" is the exception, never the fallback: every judged frame found nobody on the two-wheeler AND no person
+        was ever linked to it or close to it AND it is big enough that a rider's head would have been found AND it barely
+        moves (a parked bike nudged over the line by box jitter). A two-wheeler that rides across the line has a rider, seen
+        or not (snapshots 2026-12-17 20:32:30 / 20:32:44: blurred riders on moving bikes were reported "vehicle only")."""
         c = mod.cfg
-        if held is not None and held.get("done"):
-            return                                                      # a queued re-check of a crossing already reported
-        votes_kw = dict(min_missing=int(c.get("minMissingVotes", 3)), min_helmet=int(c.get("minHelmetVotes", 2)),
-                        min_no_rider=int(c.get("minNoRiderVotes", 3)))
-        rl = []
-        if config.TWHELMET_COLLECT_MODE:
-            jobs = []                                   # judge paused: the crossing is counted and recorded, nothing is judged
-        if final is not None:                                   # re-check / last word: the crossing frame itself was judged in the first pass
-            jobs = [tuple(j[:3]) + (None,) + tuple(j[4:]) for j in jobs]
-            with mod.lock:                                      # riders linked to this two-wheeler only after the line
-                known = {id(j[0]) for j in jobs}
-                for key, rh in mod.riders.get(ev["tid"], {}).items():
-                    if id(rh) not in known:
-                        jobs.append((rh, key, list(ev.get("box") or [0, 0, 0, 0]), None, str(key).startswith("bike-area")))
-        for job in jobs:
-            rh, ptid, pbox, top = job[:4]
-            bike_area = bool(job[4]) if len(job) > 4 else ptid == "bike-area"
-            mhp = int(c.get("minHeadPx", helmet_judge.MIN_HEAD_PX))
-            rh.judge_pending(hmin, nmin, min_head_px=mhp)                               # approach frames the judge thread did not get to
-            if top is not None:
-                rh.add(helmet_judge.judge_crop(top, hmin, nmin, bike_area=bike_area, min_head_px=mhp))   # always judge the crossing frame itself
-            verdict = rh.verdict(**votes_kw)
-            last = rh.last or {}
-            rl.append({"personId": ptid, "box": [round(v_, 1) for v_ in pbox], "verdict": verdict, "votes": list(rh.votes),
-                       "helmetConf": last.get("helmetConf"), "noHelmetConf": last.get("noHelmetConf"), "reason": last.get("reason"),
-                       "source": last.get("source"), "headPx": last.get("headPx")})
+        bh = float(ev["box"][3] - ev["box"][1]) if ev.get("box") else 0.0
+        speed = ve.speed(ev["capturedAt"])
+        ev["speed"] = None if speed is None else round(speed, 2)
+        if ve.near:
+            return helmet_judge.UNCERTAIN, "a person was on or next to the two-wheeler, head not found"
+        if bh < 4 * int(c.get("minHeadPx", helmet_judge.MIN_HEAD_PX)):
+            return helmet_judge.UNCERTAIN, "two-wheeler too small to tell whether it has a rider"
+        if speed is None or speed > float(c.get("vehicleOnlyMaxSpeed", 0.3)):
+            return helmet_judge.UNCERTAIN, "moving two-wheeler, rider not seen"
+        return helmet_judge.NO_RIDER, "two-wheeler without a rider (nobody on or near it, not moving)"
+
+    @staticmethod
+    def _plate(evs, box):
+        """Best number plate seen on the two-wheeler in its judged frames, placed on its box at the crossing (the plate keeps its
+        place on the bike). None when the rider model cannot see plates or the plate check is off."""
+        plates = [(e["plate"], e["bike"]) for e in evs if e.get("plate") is not None]
+        if not plates:
+            return None
+        hit = [(p, b) for p, b in plates if p["detected"]]
+        if not hit:
+            return {"detected": False, "conf": None, "box": None}
+        p, b = max(hit, key=lambda pb: pb[0]["conf"])
+        sx, sy = (box[2] - box[0]) / max(1.0, b[2] - b[0]), (box[3] - box[1]) / max(1.0, b[3] - b[1])
+        x1, y1, x2, y2 = p["box"]
+        return {"detected": True, "conf": p["conf"], "box": [round(box[0] + (x1 - b[0]) * sx, 1), round(box[1] + (y1 - b[1]) * sy, 1),
+                                                           round(box[0] + (x2 - b[0]) * sx, 1), round(box[1] + (y2 - b[1]) * sy, 1)]}
+
+    def _finalise_twhelmet(self, mod, ev, ve, view, boxes, frame, shape):
+        """Judge thread: the verdict of one crossing from the evidence collected BEFORE the line - nothing waits for frames
+        after it. When the approach already decided, nothing is judged here (no inference at the crossing); otherwise the best
+        views still waiting (FINAL_VIEWS) and the crossing frame itself are judged now and the evidence decided again.
+        Outcome (ev["category"]): "Helmet Detected" when every rider shows helmet evidence, "Helmet Not Detected" when any
+        rider shows no-helmet evidence, "Only Vehicle Detected" when nobody was ever on or near a parked two-wheeler (see
+        _vehicle_only), else unverified (category None): no usable view of a head, too weak or contradicting evidence."""
+        c = mod.cfg
+        params, decide_kw = self._judge_params(c)
         if config.TWHELMET_COLLECT_MODE:
             verdict, why = helmet_judge.UNCERTAIN, "helmet check paused: data-collection mode (AIV_TWHELMET_COLLECT=0 to resume)"
-        elif not rl:
-            verdict, why = helmet_judge.UNCERTAIN, "no rider found on the two-wheeler"
         else:
-            vs = [r["verdict"] for r in rl]
-            if helmet_judge.MISSING in vs:
-                verdict, why = helmet_judge.MISSING, "rider without helmet"
-            elif all(x == helmet_judge.HELMET for x in vs):
-                verdict, why = helmet_judge.HELMET, "helmet on every rider"
-            elif all(x == helmet_judge.NO_RIDER for x in vs):
-                # a two-wheeler that travelled across the picture had a rider, seen or not: "vehicle only" is reserved for one
-                # that barely moved (parked, nudged over the line by box jitter). The limit is in units of the bike's own size.
-                # And a bike so small that a rider's head on it could never reach minHeadPx (head ~ 1/4 of the bike box's
-                # height) cannot be declared rider-less either: on a far bike "no head found" means nothing.
-                bh = float(ev["box"][3] - ev["box"][1]) if ev.get("box") else 0.0
-                if bh < 4 * int(c.get("minHeadPx", helmet_judge.MIN_HEAD_PX)):
-                    verdict, why = helmet_judge.UNCERTAIN, "two-wheeler too small to tell whether it has a rider"
-                elif float(ev.get("travel") or 0.0) <= float(c.get("vehicleOnlyMaxTravel", 1.5)):
-                    verdict, why = helmet_judge.NO_RIDER, "two-wheeler without a visible rider"
-                else:
-                    verdict, why = helmet_judge.UNCERTAIN, "moving two-wheeler, rider not seen"
+            verdict, why = ve.verdict
+            if verdict in (helmet_judge.HELMET, helmet_judge.MISSING):
+                mod.decision["readyBeforeLine"] += 1
             else:
-                reasons = sorted({r["reason"] for r in rl if r.get("reason")})
-                verdict, why = helmet_judge.UNCERTAIN, "helmet could not be verified" + (f" ({'; '.join(reasons)})" if reasons else "")
-        grace = float(c.get("verdictGraceSec", 0) or 0)
-        if verdict == helmet_judge.UNCERTAIN and grace > 0 and not final and not config.TWHELMET_COLLECT_MODE:
-            with mod.lock:
-                if final is None and ev["tid"] not in mod.held:              # first pass: hold, keep collecting evidence after the line
-                    mod.held[ev["tid"]] = {"ev": ev, "jobs": jobs, "boxes": boxes, "frame": frame, "shape": shape, "hmin": hmin, "nmin": nmin,
-                                           "deadline": ev["capturedAt"] + grace, "graceSec": grace}
-            return                                                          # a re-check that is still unverified keeps waiting
-        if final is not None:
-            waited = ev.get("decidedAfterSec")
-            with mod.lock:
-                if held is not None:
-                    held["done"] = True
-                    mod.held.pop(ev["tid"], None)
-                mod.graced["decided" if verdict != helmet_judge.UNCERTAIN else "expired"] += 1
-            why += f" (decided {waited:.1f} s after the crossing)" if waited is not None else ""
-        plate = None
-        if c.get("detectPlate", True) and not config.TWHELMET_COLLECT_MODE:
-            bike_box = next((b[0] for b in boxes if b[3] is not None and b[3] == ev["tid"]), None)
-            if bike_box is not None:
-                try:
-                    plate = helmet_judge.find_plate(frame, bike_box, float(c.get("plateMinConf", 0.35)))
-                except Exception as exc:                      # the plate is extra information; never lose the helmet verdict
-                    log.warning("number-plate check failed: %s", exc)
-                if plate and plate["detected"]:
-                    boxes = list(boxes) + [(plate["box"], f"plate {plate['conf']:.2f}", (0, 255, 255), None)]
+                ve.judge(FINAL_VIEWS, params, decide_kw, extra=view)
+                verdict, why = ve.verdict
+                mod.decision["judgedAtLine"] += 1
+            if verdict == helmet_judge.NO_RIDER:
+                verdict, why = self._vehicle_only(mod, ev, ve)
+        evs = [] if config.TWHELMET_COLLECT_MODE else ve.evidence()
+        rl = helmet_judge.riders_summary(evs)
+        plate = self._plate(evs, ev["box"]) if c.get("detectPlate", True) else None
+        if plate and plate["detected"]:
+            boxes = list(boxes) + [(plate["box"], f"plate {plate['conf']:.2f}", (0, 255, 255), None)]
         key = {helmet_judge.HELMET: "compliant", helmet_judge.MISSING: "missing", helmet_judge.NO_RIDER: "vehicleOnly"}.get(verdict, "unverified")
         label = {"compliant": "Helmet compliant", "missing": "Helmet missing", "unverified": "Helmet unverified", "vehicleOnly": "Vehicle only"}[key]
         with mod.lock:
             mod.counts[key] += 1
             mod.crossings += 1
-            ev.update(label=label, verdict=verdict, category=CATEGORY.get(verdict), confirmed=verdict in CATEGORY, why=why, riders=rl, plate=plate, counts=dict(mod.counts), judge=helmet_judge.status())
+            ev.update(label=label, verdict=verdict, category=CATEGORY.get(verdict), confirmed=verdict in CATEGORY, why=why, riders=rl,
+                      framesJudged=len(evs), plate=plate, counts=dict(mod.counts), judge=helmet_judge.status())
             self._record(mod, ev, ev["capturedAt"], flash=False)
         snap = self._snapshot(frame, mod, boxes, ev, shape, f"{label.upper()}  {ev['cls']} {ev['tid']}  {ev['direction'].upper()}",
-                              color=VERDICT_BGR[verdict])
+                              color=VERDICT_BGR[verdict], zone=ev.get("zone"))
         self._emit(mod, ev, snap, frame)
 
     # ------------------------------------------------------------ drawing
@@ -936,14 +1038,16 @@ class CrossingEngine:
         cv2.putText(img, "A", (ax + 6, ay - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
         cv2.putText(img, "B", (bx + 6, by - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
 
-    def _snapshot(self, frame, mod, boxes, ev, shape, title, color=None):
+    def _snapshot(self, frame, mod, boxes, ev, shape, title, color=None, zone=None):
         img = frame.copy()
         h, w = shape
         self._draw_line(img, mod, w, h)
+        if zone is not None and color is not None:
+            _zone_mark(img, zone, color, ZONE_TAG.get(ev.get("verdict")), thick=4)
         for box, label, col, tid in boxes:
             hit = tid is not None and tid == ev["tid"]
             x1, y1, x2, y2 = (int(v) for v in box)
-            cv2.rectangle(img, (x1, y1), (x2, y2), color if (hit and color) else col, 4 if hit else 1)
+            cv2.rectangle(img, (x1, y1), (x2, y2), color if (hit and color) else col, (2 if zone is not None else 4) if hit else 1)
             cv2.putText(img, label, (x1, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
         px, py = (int(v) for v in ev["point"])
         cv2.circle(img, (px, py), 7, (0, 0, 255), -1, cv2.LINE_AA)
@@ -981,11 +1085,15 @@ class CrossingEngine:
             mod = self.mods.get(mid)
             if mod is None:
                 continue
+            for zbox, verdict, _ve in d.get("zones", []):           # two-wheeler helmet: GREEN zone = helmet, RED zone = no helmet
+                _zone_mark(annotated, [zbox[0] * sx, zbox[1] * sy, zbox[2] * sx, zbox[3] * sy], VERDICT_BGR[verdict], ZONE_TAG[verdict], thick=2)
             flashing = {tid for t, tid, _d in mod.flash if now - t <= FLASH_SEC}
             for box, label, col, tid in d.get("boxes", []):
                 x1, y1, x2, y2 = int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy)
                 hot = tid is not None and tid in flashing
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255) if hot else col, 3 if hot else 1)
+                # a crossing flashes: red for a person crossing; a two-wheeler keeps its verdict colour (white while it is still judged)
+                hot_col = (0, 0, 255) if mid == "pcross" else (col if col != COLORS["twhelmet"] else (255, 255, 255))
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), hot_col if hot else col, 3 if hot else 1)
                 cv2.putText(annotated, label, (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
         return annotated
 
@@ -1037,7 +1145,7 @@ class CrossingEngine:
         else:
             out["judge"] = helmet_judge.status()
             with mod.lock:
-                out["grace"] = {"seconds": float(mod.cfg.get("verdictGraceSec", 0) or 0), "waiting": len(mod.held), **mod.graced}
+                out["decision"] = dict(mod.decision)      # verdict ready before the line / judged at the line / duplicate track ids
             out["dataset"] = dict(mod.dataset, enabled=bool(mod.cfg.get("captureDataset")) or config.TWHELMET_COLLECT_MODE,
                                   collectMode=config.TWHELMET_COLLECT_MODE)
             if config.TWHELMET_COLLECT_MODE:
