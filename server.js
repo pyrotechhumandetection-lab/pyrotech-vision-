@@ -1,8 +1,11 @@
 /*
- * PYROTECH VISION — Network-accessible development server.
+ * PYROTECH VISION — web UI server (the production server: the UI has no build step).
+ * Serves index.html / css / js / assets as they are and forwards /api to the backend; no watching,
+ * no reloading, no npm packages. On the AI box it runs as pyrotech-vision-frontend.service
+ * (./aivision.sh install, NODE_ENV=production).
  *
- * Start:
- * npm run dev
+ * Start by hand:
+ * npm start            (npm run dev is the same command)
  *
  * Default:
  * HOST=0.0.0.0

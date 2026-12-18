@@ -34,6 +34,8 @@ D:\ui\                         (repository root = frontend; copy this ONE folder
 ├── start.cmd                   same as start_backend.cmd (old name)
 ├── start-backend.cmd           backend only, no checks (advanced)
 ├── start-frontend.cmd          starts server.js
+├── aivision.sh                 Debian AI box: install, update, services, status, NPU (one script)
+├── setup-box.sh                Debian AI box: both services + fixed IP 192.168.0.200 for a direct laptop cable
 ├── .env.example                all settings for both parts (copy to .env)
 ├── README.md
 ├── scripts\debian\              Debian AI box: systemd services, status, perf-tune.sh (performance monitor / CPU optimizer)
@@ -135,6 +137,11 @@ Console: `http://<box-ip>:5173`. The first run needs internet and takes a few mi
 | `./aivision.sh npu setup` / `status` / `check` | Rockchip RK3588 NPU for Human / Vehicle / Human Count ([details](docs/DEBIAN_AI_BOX_DEPLOYMENT.md#14-rockchip-npu-rk3588)) |
 | `./aivision.sh uninstall` | remove the services (data, models, `.env` are kept) |
 | `./aivision.sh <command> --help` | details |
+
+**Direct cable to a laptop (no router, no internet):** `./setup-box.sh` writes and enables both services
+(start at every boot, restart after a crash), gives the laptop's Ethernet port the fixed address
+`192.168.0.200`, starts and checks everything. Laptop: `192.168.0.10`, mask `255.255.255.0`; then open
+`http://192.168.0.200:5173`. Details and troubleshooting: [docs/DIRECT_LAPTOP_LINK.md](docs/DIRECT_LAPTOP_LINK.md).
 
 Optional tools: `backend/tools/install-grounding-dino.sh <folder>` (Object Monitoring Layer 3),
 `backend/tools/download-wheels.sh` (all packages to `backend/wheels/linux` for an offline install).

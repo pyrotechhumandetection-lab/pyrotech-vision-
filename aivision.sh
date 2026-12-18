@@ -662,13 +662,13 @@ BACKEND_FILE="$TMP/$BACKEND_UNIT"; FRONTEND_FILE="$TMP/$FRONTEND_UNIT"
 
 cat > "$BACKEND_FILE" <<EOF
 $MARKER
-# Re-run ./aivision.sh install to change it; edits here are overwritten.
+# Written by ./aivision.sh install and ./setup-box.sh (same file) - edits here are overwritten.
 [Unit]
 Description=PYROTECH VISION backend (detection API: human, vehicle, human count, fire & smoke, object)
 Documentation=file://${REPO// /%20}/docs/DEBIAN_AI_BOX_DEPLOYMENT.md
-# cameras are on the network; the backend itself retries cameras that are not reachable yet
-After=network-online.target
-Wants=network-online.target
+# no wait for network-online.target: offline (direct cable to a laptop, or nothing plugged in at boot) that wait
+# only delays the start. The backend listens on 127.0.0.1 and retries cameras that are not reachable yet.
+After=network.target
 # never give up restarting (each failure is logged in the journal)
 StartLimitIntervalSec=0
 
@@ -699,12 +699,12 @@ EOF
 
 cat > "$FRONTEND_FILE" <<EOF
 $MARKER
-# Re-run ./aivision.sh install to change it; edits here are overwritten.
+# Written by ./aivision.sh install and ./setup-box.sh (same file) - edits here are overwritten.
 [Unit]
 Description=PYROTECH VISION web UI (serves the operator console, forwards /api to the backend)
 Documentation=file://${REPO// /%20}/docs/DEBIAN_AI_BOX_DEPLOYMENT.md
-After=network-online.target
-Wants=network-online.target
+# listens on 0.0.0.0, so no address has to be up yet (no wait for network-online.target)
+After=network.target
 # independent of the backend: the UI stays reachable and shows "backend not reachable" meanwhile
 StartLimitIntervalSec=0
 
