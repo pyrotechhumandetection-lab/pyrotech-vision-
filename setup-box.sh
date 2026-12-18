@@ -1,39 +1,29 @@
 #!/usr/bin/env bash
 # ==========================================================================================
-#  PYROTECH VISION - set up the AI box in one go: both services + fixed IP 192.168.0.200
+#  PYROTECH VISION - backend + web UI as services that start at every boot of the AI box
 #
 #      ./setup-box.sh
 #
-#  What it does (safe to run again - it only rewrites its own files):
-#   1. checks the project, the Python environment (backend/.venv), Node.js and the Ethernet ports
-#   2. writes and enables two systemd services that start at every boot and restart after any crash:
-#        pyrotech-vision-backend    backend/main.py on 127.0.0.1:8000 (reachable on the box only)
-#        pyrotech-vision-frontend   web UI on 0.0.0.0:5173 - the browser calls /api on the same address
-#                                   and the web UI passes those calls on to the backend
-#   3. gives the Ethernet port of the laptop cable the fixed address 192.168.0.200/24 (NetworkManager
-#      profile "pyrotech-direct": no DHCP, no gateway, no internet needed, active at every boot)
-#   4. starts both services and checks the web UI, the backend API and the box address
+#  It manages exactly two things, the systemd services
+#      pyrotech-vision-backend    backend/main.py on 127.0.0.1:8000 (reachable on the box only)
+#      pyrotech-vision-frontend   web UI on 0.0.0.0:5173 - on every address the box has, so also
+#                                 on 192.168.0.200 (LAN0): http://192.168.0.200:5173
+#  Both start at every boot, after the network is up (as before), and restart after any crash.
 #
-#  Laptop (its Ethernet adapter): IP 192.168.0.10, subnet mask 255.255.255.0, gateway and DNS empty
-#  Then open:                     http://192.168.0.200:5173
+#  It never changes the network, the cameras, the firewall or any other setting of the box. The box
+#  keeps its own addresses (LAN0: 192.168.0.200 and the camera-switch address).
 #
-#  Run it as the user who owns this folder (it asks for the sudo password), with the laptop cable
-#  plugged into the box. It needs backend/.venv and Node.js: ./aivision.sh setup installs both
-#  (once, while the box has internet). After that nothing is downloaded any more.
+#  Run it as the user who owns this folder (it asks for the sudo password). Safe to run again.
+#  It needs backend/.venv and Node.js: ./aivision.sh setup installs both (once, with internet).
+#  ./aivision.sh install and ./aivision.sh update write the very same two unit files.
 #
 #  Options:
-#    --iface PORT          Ethernet port of the laptop cable (default: found automatically)
-#    --address IP/PREFIX   address of the box on that port (default 192.168.0.200/24)
-#    --ui-port N           web UI port (default: PORT in .env, else 5173)
-#    --now                 switch the port now even if this SSH session runs over it (the session drops)
-#    --force               go on although another network of the box uses the same addresses,
-#                          or although --iface names a port that is in use
-#    --no-network          services only - leave the network alone
-#    --wait N              seconds to wait for the backend after starting it (default 120)
-#    --user NAME           run the services as NAME (default: the owner of this folder)
-#    --uninstall           remove both services and the network profile (cameras, events, snapshots stay)
+#    --ui-port N    web UI port (default: PORT in .env, else 5173)
+#    --wait N       seconds to wait for the backend after starting it (default 120)
+#    --user NAME    run the services as NAME (default: the owner of this folder)
+#    --uninstall    stop and remove the two services (cameras, events, snapshots and settings stay)
 #
-#  Checks after a reboot, troubleshooting: docs/DIRECT_LAPTOP_LINK.md
+#  Details and troubleshooting: docs/DIRECT_LAPTOP_LINK.md
 # ==========================================================================================
 set -euo pipefail
 
@@ -44,16 +34,15 @@ cd "$REPO"
 BACKEND_UNIT="pyrotech-vision-backend.service"
 FRONTEND_UNIT="pyrotech-vision-frontend.service"
 UNITS=("$BACKEND_UNIT" "$FRONTEND_UNIT")
-# the AIV_* overrides exist for the tests only (backend/tests/test_setup_box.py)
-UNIT_DIR="${AIV_UNIT_DIR:-/etc/systemd/system}"
-NM_DIR="${AIV_NM_DIR:-/etc/NetworkManager/system-connections}"
-SYSNET="${AIV_SYSFS_NET:-/sys/class/net}"
+UNIT_DIR="${AIV_UNIT_DIR:-/etc/systemd/system}"     # AIV_UNIT_DIR: tests only (backend/tests/test_setup_box.py)
 # same marker as ./aivision.sh install: both scripts write the same two unit files and accept each other's
 MARKER="# Managed by PYROTECH VISION scripts/debian/install-services.sh"
-PROFILE_ID="pyrotech-direct"
-PROFILE_UUID="638040cb-8aad-48d4-a215-1e08aa65948b"
 BIND="0.0.0.0"
-# ufw lives in /usr/sbin, which is not in a normal user's PATH on Debian
+# The first version of this script (18 Dec 2026, commit 341a6c0) also wrote the NetworkManager profile
+# "pyrotech-direct" with this UUID. On the AI box it took over LAN0 at the next boot and dropped the camera
+# address, so the cameras stopped. This version only LOOKS for it (read-only) and says how to remove it.
+OLD_PROFILE_UUID="638040cb-8aad-48d4-a215-1e08aa65948b"
+# ufw lives in /usr/sbin, which is not in a normal user's PATH on Debian (only read here, never changed)
 UFW="$(command -v ufw 2>/dev/null || { [[ -x /usr/sbin/ufw ]] && echo /usr/sbin/ufw; } || true)"
 
 say()  { printf '\n\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -65,20 +54,14 @@ die()  { printf '\n\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '3,/^# =====/p' "$SELF" | sed -e '$d' -e 's/^#  //' -e 's/^#$//'; }
 
 # ---------------------------------------------------------------- options
-IFACE=""; ADDRESS="192.168.0.200/24"; UI_PORT=""; SVC_USER=""; WAIT=120
-NOW=0; FORCE=0; NO_NET=0; UNINSTALL=0
+UI_PORT=""; SVC_USER=""; WAIT=120; UNINSTALL=0
 while (($#)); do
   case "$1" in
-    --iface)      IFACE="${2:?--iface needs a port name}"; shift ;;
-    --address)    ADDRESS="${2:?--address needs IP/PREFIX}"; shift ;;
-    --ui-port)    UI_PORT="${2:?--ui-port needs a number}"; shift ;;
-    --user)       SVC_USER="${2:?--user needs a name}"; shift ;;
-    --wait)       WAIT="${2:?--wait needs seconds}"; shift ;;
-    --now)        NOW=1 ;;
-    --force)      FORCE=1 ;;
-    --no-network) NO_NET=1 ;;
-    --uninstall)  UNINSTALL=1 ;;
-    -h|--help)    usage; exit 0 ;;
+    --ui-port)   UI_PORT="${2:?--ui-port needs a number}"; shift ;;
+    --user)      SVC_USER="${2:?--user needs a name}"; shift ;;
+    --wait)      WAIT="${2:?--wait needs seconds}"; shift ;;
+    --uninstall) UNINSTALL=1 ;;
+    -h|--help)   usage; exit 0 ;;
     *) die "Unknown option: $1 (see ./setup-box.sh --help)" ;;
   esac
   shift
@@ -132,22 +115,20 @@ except Exception:
 PY
   fi
 }
-
-# IPv4 arithmetic in bash (no extra tools)
-OCT='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
-is_ipv4()     { [[ $1 =~ ^$OCT\.$OCT\.$OCT\.$OCT$ ]]; }
-ip2int()      { local IFS=.; local -a o; read -ra o <<<"$1"; echo $(( (10#${o[0]} << 24) | (10#${o[1]} << 16) | (10#${o[2]} << 8) | 10#${o[3]} )); }
-int2ip()      { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
-prefix_mask() { echo $(( (0xFFFFFFFF << (32 - $1)) & 0xFFFFFFFF )); }
-overlap() {     # overlap A/PA B/PB - true when the two networks share addresses
-  local pa="${1#*/}" pb="${2#*/}" p m
-  p=$(( pa < pb ? pa : pb )); m="$(prefix_mask "$p")"
-  (( ($(ip2int "${1%/*}") & m) == ($(ip2int "${2%/*}") & m) ))
+old_profile_present() {   # read-only: is the network profile of the first version still installed?
+  command -v nmcli >/dev/null 2>&1 || return 1
+  grep -qxF "$OLD_PROFILE_UUID" < <(nmcli -t -f UUID connection show 2>/dev/null || true)
+}
+old_profile_help() {
+  note "The network profile 'pyrotech-direct' from the first version of this script is still installed.
+         At boot it takes over LAN0 and drops the camera address, so the cameras stop. This script does not
+         touch the network - remove the profile yourself and restart (LAN0's own profile comes back, as before):
+             sudo sh -c 'nmcli connection delete uuid $OLD_PROFILE_UUID; reboot'"
 }
 
-# ---------------------------------------------------------------- uninstall
+# ---------------------------------------------------------------- uninstall (services only)
 if (( UNINSTALL )); then
-  say "Removing the PYROTECH VISION services (cameras, events, snapshots and settings stay)"
+  say "Removing the two PYROTECH VISION services (cameras, events, snapshots and settings stay)"
   for u in "$FRONTEND_UNIT" "$BACKEND_UNIT"; do
     if unit_ours "$u"; then
       as_root systemctl disable --now "$u" >/dev/null 2>&1 || true
@@ -158,21 +139,12 @@ if (( UNINSTALL )); then
     fi
   done
   as_root systemctl daemon-reload
-  if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager; then
-    if grep -qxF "$PROFILE_UUID" < <(nmcli -t -f UUID connection show 2>/dev/null || true); then
-      as_root nmcli connection delete uuid "$PROFILE_UUID" >/dev/null
-      ok "network profile $PROFILE_ID removed"
-    else info "no network profile $PROFILE_ID"
-    fi
-  elif [[ -f "$NM_DIR/$PROFILE_ID.nmconnection" ]]; then
-    as_root rm -f "$NM_DIR/$PROFILE_ID.nmconnection"; ok "network profile $PROFILE_ID removed"
-  fi
-  [[ -z "$UFW" ]] || info "a ufw rule for the web UI port stays (remove it with: sudo ufw delete allow <port>/tcp)"
+  if old_profile_present; then old_profile_help; fi
   exit 0
 fi
 
 # ================================================================ 1. checks (nothing is changed here)
-say "1/4 Checking the box and the project ($REPO)"
+say "1/3 Checking the project ($REPO)"
 [[ "$(uname -s)" == "Linux" ]] || die "Linux only."
 command -v systemctl >/dev/null 2>&1 || die "systemctl not found - this needs a systemd-based Debian."
 for f in backend/main.py server.js index.html; do
@@ -246,120 +218,14 @@ if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 16 )); then
 fi
 ok "Node.js $("$NODE" -v) ($NODE) - the web UI needs no npm packages and no build step"
 
-# network: address, port for the laptop cable, conflicts
-NET_OK=1; SSH_RISK=0
-if (( NO_NET )); then
-  info "--no-network: the network is left as it is"
-else
-  command -v nmcli >/dev/null 2>&1 || die "nmcli not found - NetworkManager is needed for the fixed address (or use --no-network)."
-  systemctl is-active --quiet NetworkManager || die "NetworkManager is not running (sudo systemctl enable --now NetworkManager), or use --no-network."
-
-  re='^([0-9.]+)/([0-9]{1,2})$'
-  [[ "$ADDRESS" =~ $re ]] || die "--address must be an IPv4 address with its prefix, e.g. 192.168.0.200/24 (prefix 8-30)"
-  IP="${BASH_REMATCH[1]}"; PREFIX="$((10#${BASH_REMATCH[2]}))"
-  if ! is_ipv4 "$IP" || (( PREFIX < 8 || PREFIX > 30 )); then
-    die "--address must be an IPv4 address with its prefix, e.g. 192.168.0.200/24 (prefix 8-30)"
-  fi
-  first="${IP%%.*}"
-  if (( first < 1 || first > 223 || first == 127 )) || [[ "$IP" == 169.254.* ]]; then
-    die "$IP cannot be used on a cable (loopback, link-local or multicast address)"
-  fi
-  MASKN="$(prefix_mask "$PREFIX")"; IPN="$(ip2int "$IP")"; NETN=$(( IPN & MASKN )); BCN=$(( NETN | (~MASKN & 0xFFFFFFFF) ))
-  (( IPN != NETN && IPN != BCN )) || die "$IP/$PREFIX is the network or broadcast address - choose a host address"
-  NETWORK="$(int2ip "$NETN")/$PREFIX"; MASK="$(int2ip "$MASKN")"; LAPTOP=""
-  for k in 10 11 1 2; do
-    c=$(( NETN + k ))
-    if (( c != IPN && c < BCN )); then LAPTOP="$(int2ip "$c")"; break; fi
-  done
-
-  # physical Ethernet ports only (a "device" link in sysfs) - Docker's veth pairs and bridges are not ports
-  declare -A V4=() LINK=() CONN=() KIND=()
-  PORTS=()
-  while read -r _ dev fam cidr _; do
-    [[ "$fam" == "inet" ]] || continue
-    [[ "$cidr" == */* ]] || cidr="$cidr/32"
-    [[ "$cidr" == 169.254.* ]] && continue
-    V4[$dev]="${V4[$dev]:-}${V4[$dev]:+ }$cidr"
-  done < <(ip -4 -o addr show 2>/dev/null || true)
-  while IFS=: read -r dev typ st conn; do
-    [[ "$typ" == "ethernet" && -e "$SYSNET/$dev/device" ]] || continue
-    PORTS+=("$dev")
-    LINK[$dev]="$(cat "$SYSNET/$dev/carrier" 2>/dev/null || echo 0)"
-    CONN[$dev]="${conn//\\:/:}"
-    if [[ "$st" == "unmanaged" ]]; then KIND[$dev]="unmanaged"
-    elif [[ "${CONN[$dev]}" == "$PROFILE_ID" || " ${V4[$dev]:-} " == *" $IP/"* ]]; then KIND[$dev]="ours"
-    elif [[ -n "${V4[$dev]:-}" ]]; then KIND[$dev]="busy"
-    else KIND[$dev]="free"
-    fi
-  done < <(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null || true)
-  ((${#PORTS[@]})) || die "No Ethernet port found (nmcli device status)."
-
-  ours=(); free=(); freelink=()
-  for d in "${PORTS[@]}"; do
-    case "${KIND[$d]}" in
-      ours)      what="$PROFILE_ID (this setup)"; ours+=("$d") ;;
-      busy)      what="in use - profile '${CONN[$d]}'" ;;
-      unmanaged) what="not managed by NetworkManager" ;;
-      *)         what="free"; free+=("$d"); if [[ "${LINK[$d]}" == "1" ]]; then freelink+=("$d"); fi ;;
-    esac
-    info "$(printf '%-12s cable: %-8s IPv4: %-20s %s' "$d" "$([[ "${LINK[$d]}" == "1" ]] && echo link || echo 'no link')" "${V4[$d]:-none}" "$what")"
-  done
-
-  if [[ -n "$IFACE" ]]; then
-    [[ " ${PORTS[*]} " == *" $IFACE "* ]] || die "$IFACE is not an Ethernet port of this box (ports: ${PORTS[*]})"
-    case "${KIND[$IFACE]}" in
-      unmanaged) die "$IFACE is not managed by NetworkManager (it is listed in /etc/network/interfaces).
-       Remove that port's lines there (keep lo), then: sudo systemctl restart NetworkManager" ;;
-      busy) (( FORCE )) || die "$IFACE is in use (${V4[$IFACE]}, profile '${CONN[$IFACE]}'). The fixed address would replace that,
-       and whatever is on that port (cameras) would stop. Plug the laptop into a free port, or add --force." ;;
-    esac
-  elif ((${#ours[@]} == 1)); then
-    IFACE="${ours[0]}"; info "keeping the existing $PROFILE_ID profile on $IFACE (--iface PORT moves it)"
-  elif ((${#freelink[@]} == 1)); then
-    IFACE="${freelink[0]}"
-  elif ((${#freelink[@]} > 1)); then
-    die "Cables are plugged into more than one free port (${freelink[*]}) - name the laptop's port: --iface PORT"
-  elif ((${#free[@]} == 1)); then
-    IFACE="${free[0]}"
-  elif ((${#free[@]} > 1)); then
-    die "Several free ports (${free[*]}) and no cable in any of them - plug the laptop in and run again,
-       or name the port: --iface PORT"
-  else
-    die "No free Ethernet port for the laptop (see the list above).
-       Plug the laptop into a free port and run again, or name its port: --iface PORT
-       (a laptop that shares its internet over this cable gives it a 192.168.137.x address - turn sharing off)"
-  fi
-  ok "laptop port: $IFACE -> $IP/$PREFIX"
-
-  # the same network on another interface: replies to the laptop could leave through the wrong one
-  CONFLICT=0
-  while read -r _ dev fam cidr _; do
-    [[ "$fam" == "inet" && "$dev" != "$IFACE" && "$dev" != "lo" ]] || continue
-    [[ "$cidr" == */* ]] || cidr="$cidr/32"
-    if overlap "$cidr" "$NETWORK"; then note "$dev has $cidr - the same network as $IP/$PREFIX"; CONFLICT=1; fi
-  done < <(ip -4 -o addr show 2>/dev/null || true)
-  if (( CONFLICT && ! FORCE )); then
-    die "Replies to the laptop could leave through the wrong port. Disconnect that network and run again,
-       use another network for the cable (--address 10.10.0.200/24 -> laptop 10.10.0.10), or add --force
-       if that network will not be connected while the laptop is."
-  fi
-
-  # an SSH session that would move to the cable port (or runs over it) is not cut without --now
-  if [[ -n "${SSH_CONNECTION:-}" ]]; then
-    client="${SSH_CONNECTION%% *}"; client="${client#::ffff:}"
-    if is_ipv4 "$client"; then
-      route="$(ip route get "$client" 2>/dev/null || true)"; sdev=""
-      re=' dev ([^ ]+)'; if [[ $route =~ $re ]]; then sdev="${BASH_REMATCH[1]}"; fi
-      if [[ "$sdev" == "$IFACE" ]] || overlap "$client/32" "$NETWORK"; then SSH_RISK=1; fi
-    fi
-  fi
-fi
+OLD_PROFILE=0
+if old_profile_present; then OLD_PROFILE=1; old_profile_help; fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# ================================================================ 2. services
-say "2/4 systemd services: start at every boot, restart after a crash"
+# ================================================================ 2. the two services
+say "2/3 systemd services: start at every boot, restart after a crash"
 q() { local s="${1//%/%%}"; printf '"%s"' "$s"; }     # quote a path for ExecStart
 BACKEND_FILE="$TMP/$BACKEND_UNIT"; FRONTEND_FILE="$TMP/$FRONTEND_UNIT"
 
@@ -369,9 +235,9 @@ $MARKER
 [Unit]
 Description=PYROTECH VISION backend (detection API: human, vehicle, human count, fire & smoke, object)
 Documentation=file://${REPO// /%20}/docs/DEBIAN_AI_BOX_DEPLOYMENT.md
-# no wait for network-online.target: offline (direct cable to a laptop, or nothing plugged in at boot) that wait
-# only delays the start. The backend listens on 127.0.0.1 and retries cameras that are not reachable yet.
-After=network.target
+# cameras are on the network; the backend itself retries cameras that are not reachable yet
+After=network-online.target
+Wants=network-online.target
 # never give up restarting (each failure is logged in the journal)
 StartLimitIntervalSec=0
 
@@ -406,8 +272,8 @@ $MARKER
 [Unit]
 Description=PYROTECH VISION web UI (serves the operator console, forwards /api to the backend)
 Documentation=file://${REPO// /%20}/docs/DEBIAN_AI_BOX_DEPLOYMENT.md
-# listens on 0.0.0.0, so no address has to be up yet (no wait for network-online.target)
-After=network.target
+After=network-online.target
+Wants=network-online.target
 # independent of the backend: the UI stays reachable and shows "backend not reachable" meanwhile
 StartLimitIntervalSec=0
 
@@ -447,85 +313,8 @@ as_root systemctl daemon-reload
 out="$(as_root systemctl enable "${UNITS[@]}" 2>&1)" || die "systemctl enable failed: $out"
 ok "$UNIT_DIR/$BACKEND_UNIT and $FRONTEND_UNIT - enabled for every boot"
 
-# the laptop has to reach the web UI port
-if [[ -n "$UFW" ]]; then
-  st="$(as_root "$UFW" status 2>/dev/null || true)"
-  if [[ "$st" == *"Status: active"* ]]; then
-    if grep -qE "^$UI_PORT(/tcp)?[[:space:]]+ALLOW" <<<"$st"; then ok "ufw already allows port $UI_PORT"
-    else as_root "$UFW" allow "$UI_PORT/tcp" comment 'PYROTECH VISION web UI' >/dev/null; ok "ufw: allowed port $UI_PORT/tcp (nothing else)"
-    fi
-  else info "ufw is installed but not active"
-  fi
-else
-  info "no ufw firewall"
-fi
-
-# ================================================================ 3. network
-if (( NO_NET )); then
-  say "3/4 Network: left as it is (--no-network)"
-else
-  say "3/4 Network: $IP/$PREFIX on $IFACE (NetworkManager profile $PROFILE_ID)"
-  cat > "$TMP/$PROFILE_ID.nmconnection" <<EOF
-# PYROTECH VISION - direct Ethernet cable to a laptop. Written by ./setup-box.sh; edits here are overwritten.
-#   box $IP/$PREFIX on $IFACE   laptop $LAPTOP, mask $MASK, no gateway, no DNS   web UI http://$IP:$UI_PORT
-# no gateway + never-default: the cable never becomes the way to the internet (Wi-Fi keeps that role);
-# autoconnect-priority 100: chosen over any DHCP profile of the same port, at every boot.
-[connection]
-id=$PROFILE_ID
-uuid=$PROFILE_UUID
-type=ethernet
-interface-name=$IFACE
-autoconnect=true
-autoconnect-priority=100
-
-[ethernet]
-
-[ipv4]
-method=manual
-address1=$IP/$PREFIX
-never-default=true
-may-fail=false
-
-[ipv6]
-method=disabled
-EOF
-  # an older copy under another UUID (for example made by hand with nmcli) would compete with this one
-  while IFS=: read -r uuid name; do
-    if [[ "$name" == "$PROFILE_ID" && "$uuid" != "$PROFILE_UUID" ]]; then
-      as_root nmcli connection delete uuid "$uuid" >/dev/null && info "removed an older '$PROFILE_ID' profile ($uuid)"
-    fi
-  done < <(nmcli -t -f UUID,NAME connection show 2>/dev/null || true)
-  # NetworkManager ignores profile files that other users can read: root, mode 600
-  as_root install -m 0600 -o root -g root "$TMP/$PROFILE_ID.nmconnection" "$NM_DIR/$PROFILE_ID.nmconnection"
-  as_root nmcli connection reload
-  ok "$NM_DIR/$PROFILE_ID.nmconnection - $IP/$PREFIX on $IFACE at every boot, no DHCP, no gateway"
-
-  if [[ " ${V4[$IFACE]:-} " == *" $IP/$PREFIX "* ]]; then
-    ok "$IFACE already has $IP/$PREFIX"
-  elif [[ "${LINK[$IFACE]}" != "1" ]]; then
-    info "no cable in $IFACE yet - the address comes up by itself when the laptop is connected"
-  elif (( SSH_RISK && ! NOW )); then
-    note "this SSH session would be cut by switching $IFACE now, so it was not switched. It switches at the next
-         boot (or when the cable is plugged in again) - or run again with --now and reconnect to $IP."
-  else
-    if out="$(as_root nmcli connection up uuid "$PROFILE_UUID" ifname "$IFACE" 2>&1)"; then
-      for _ in $(seq 1 10); do
-        [[ " $(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ') " == *" $IP/$PREFIX "* ]] && break
-        sleep 0.5
-      done
-      if [[ " $(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ') " == *" $IP/$PREFIX "* ]]; then
-        ok "$IFACE has $IP/$PREFIX now"
-      else
-        bad "$IFACE does not show $IP/$PREFIX - check: nmcli device show $IFACE"; NET_OK=0
-      fi
-    else
-      bad "NetworkManager could not switch $IFACE: $out"; NET_OK=0
-    fi
-  fi
-fi
-
-# ================================================================ 4. start + checks
-say "4/4 Starting the services and checking them"
+# ================================================================ 3. start + checks
+say "3/3 Starting the services and checking them"
 as_root systemctl restart "$BACKEND_UNIT"
 as_root systemctl restart "$FRONTEND_UNIT"
 ui=0; api=0; t0=$SECONDS
@@ -544,19 +333,24 @@ for u in "${UNITS[@]}"; do
   [[ "$(systemctl is-enabled "$u" 2>/dev/null || true)" == "enabled" ]] || { bad "$u is not enabled for boot"; enabled=0; }
 done
 (( ! enabled )) || ok "both services start at every boot and restart after a crash"
-if (( ! NO_NET )) && [[ " $(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ') " == *" $IP/$PREFIX "* ]]; then
-  if [[ "$(http_status "http://$IP:$UI_PORT/")" == "200" ]]; then ok "http://$IP:$UI_PORT answers on the box address"
-  else bad "http://$IP:$UI_PORT does not answer"; NET_OK=0
+
+# read-only: things the services cannot change, but that decide whether the laptop gets in
+if [[ -n "$UFW" ]]; then
+  st="$(as_root "$UFW" status 2>/dev/null || true)"
+  if [[ "$st" == *"Status: active"* ]] && ! grep -qE "^$UI_PORT(/tcp)?[[:space:]]+ALLOW" <<<"$st"; then
+    note "ufw is active and does not allow port $UI_PORT - other PCs cannot open the web UI. Run: sudo ufw allow $UI_PORT/tcp"
   fi
 fi
 
-say "Done"
-if (( NO_NET )); then
-  echo "  Open http://<box address>:$UI_PORT"
-else
-  echo "  Laptop (Ethernet adapter):  IP $LAPTOP   subnet mask $MASK   gateway: empty   DNS: empty"
-  echo "  Then open:                  http://$IP:$UI_PORT"
-  echo "  Cable: into $IFACE (the address belongs to that port)"
-fi
-echo "  Test a cold start: sudo reboot - checks and troubleshooting: docs/DIRECT_LAPTOP_LINK.md"
-(( ui && api && enabled && NET_OK )) || exit 1
+say "Done - the network was not changed. Open the web UI at an address of this box:"
+listed=0
+while read -r _ dev fam cidr _; do
+  [[ "$fam" == "inet" && "$dev" != "lo" && "$cidr" != 169.254.* ]] || continue
+  case "$dev" in docker*|br-*|veth*) continue ;; esac
+  printf '    http://%-18s (%s)\n' "${cidr%/*}:$UI_PORT" "$dev"
+  listed=1
+done < <(ip -4 -o addr show 2>/dev/null || true)
+(( listed )) || echo "    http://<box address>:$UI_PORT"
+echo "  Status: ./aivision.sh status     Logs: journalctl -u $BACKEND_UNIT -f"
+if (( OLD_PROFILE )); then old_profile_help; fi
+(( ui && api && enabled && ! OLD_PROFILE )) || exit 1

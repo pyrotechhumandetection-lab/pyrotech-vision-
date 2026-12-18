@@ -229,18 +229,16 @@ A normal user may need `sudo` for `journalctl`, or once: `sudo usermod -aG syste
   print every address of the box). The frontend uses the relative path `/api`, so nothing has to be
   configured when the IP changes - just use the new address.
 * Give the box a fixed address (DHCP reservation in the router, or a static address in Debian) so the
-  URL stays the same. Direct cable to a laptop, no router and no internet (box `192.168.0.200`, laptop
-  `192.168.0.10`): `./setup-box.sh` - see [DIRECT_LAPTOP_LINK.md](DIRECT_LAPTOP_LINK.md).
+  URL stays the same. Laptop without router or internet (box `192.168.0.200` on LAN0, laptop `192.168.0.10`):
+  [DIRECT_LAPTOP_LINK.md](DIRECT_LAPTOP_LINK.md). `./setup-box.sh` installs only the two services - it never
+  changes the network.
 * Firewall: with **ufw** active, `install-services.sh --open-firewall` adds exactly one rule
   (`5173/tcp`). Or by hand: `sudo ufw allow 5173/tcp`. The firewall is never disabled. Other
   firewalls (nftables/iptables rules): allow incoming TCP 5173.
 * Another UI port: `./aivision.sh install --ui-port 8080` (any port ≥ 1024 except the
   backend port; 80 is refused).
-* The services do not wait for `network-online.target` (since 2026-12-18): offline, or with nothing
-  plugged in at boot, that wait only delayed the start. Neither service needs an address to start (the
-  web UI listens on `0.0.0.0`, the backend on `127.0.0.1`), and the backend retries cameras that are not
-  reachable yet on its own (§2). Units installed before that still wait: `./aivision.sh install --skip-setup`
-  or `./setup-box.sh` rewrites them (both scripts write the same two files).
+* `network-online.target` only means the network is configured - not that cameras are reachable.
+  The backend therefore retries cameras on its own (§2).
 
 ---
 

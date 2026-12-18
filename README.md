@@ -35,7 +35,7 @@ D:\ui\                         (repository root = frontend; copy this ONE folder
 ├── start-backend.cmd           backend only, no checks (advanced)
 ├── start-frontend.cmd          starts server.js
 ├── aivision.sh                 Debian AI box: install, update, services, status, NPU (one script)
-├── setup-box.sh                Debian AI box: both services + fixed IP 192.168.0.200 for a direct laptop cable
+├── setup-box.sh                Debian AI box: the backend + web UI services only (start at boot); never touches the network
 ├── .env.example                all settings for both parts (copy to .env)
 ├── README.md
 ├── scripts\debian\              Debian AI box: systemd services, status, perf-tune.sh (performance monitor / CPU optimizer)
@@ -138,10 +138,10 @@ Console: `http://<box-ip>:5173`. The first run needs internet and takes a few mi
 | `./aivision.sh uninstall` | remove the services (data, models, `.env` are kept) |
 | `./aivision.sh <command> --help` | details |
 
-**Direct cable to a laptop (no router, no internet):** `./setup-box.sh` writes and enables both services
-(start at every boot, restart after a crash), gives the laptop's Ethernet port the fixed address
-`192.168.0.200`, starts and checks everything. Laptop: `192.168.0.10`, mask `255.255.255.0`; then open
-`http://192.168.0.200:5173`. Details and troubleshooting: [docs/DIRECT_LAPTOP_LINK.md](docs/DIRECT_LAPTOP_LINK.md).
+**Services only:** `./setup-box.sh` writes and enables the two services (start at every boot, restart after
+a crash), starts and checks them - and nothing else: the network, cameras and firewall are never changed.
+Laptop without router or internet: `192.168.0.10`, mask `255.255.255.0`, then `http://192.168.0.200:5173`
+(LAN0's own address). Details and troubleshooting: [docs/DIRECT_LAPTOP_LINK.md](docs/DIRECT_LAPTOP_LINK.md).
 
 Optional tools: `backend/tools/install-grounding-dino.sh <folder>` (Object Monitoring Layer 3),
 `backend/tools/download-wheels.sh` (all packages to `backend/wheels/linux` for an offline install).
