@@ -28,44 +28,76 @@
   function setTheme(t) { state.setPref('theme', t); applyPrefs(); }
 
   // ---------- backend ----------
-  async function checkBackend(force) {
-    const was = api.status.connected;
+  // One health check at a time (api.checkHealth is single-flight); the next one is scheduled from the
+  // state it produced: every 30 s while connected, 3/5/8/12/20/30 s while reconnecting or disconnected.
+  // The page's data and live streams survive the "reconnecting" window; only a confirmed loss
+  // (3 failed checks in a row) clears them, and the first successful check afterwards restores them.
+  let checking = null;
+  function checkBackend(force) {
+    if (checking) return checking;
+    checking = runCheck(force).finally(function () { checking = null; scheduleHealth(); });
+    return checking;
+  }
+  async function runCheck(force) {
+    const was = api.status.connected, wasState = api.status.state;
     await api.checkHealth();
-    await state.refreshFromBackend();
-    if (api.status.connected) await state.pollCameras();   // live sessions for camera IP / active state
-    updateConn();
-    if (force || was !== api.status.connected) {
-      state.emit('backend');
-      const cur = router.current();
-      if (cur && cur.page.onBackend) cur.page.onBackend();
+    const st = api.status;
+    if (st.state === 'reconnecting') {          // keep everything: just show it in the pill and try again soon
+      updateConn();
+      return st;
     }
-    if (was && !api.status.connected) ui.toast('error', 'Backend connection lost', api.status.error || '');
-    if (!was && api.status.connected && api.status.checked && force !== true) ui.toast('success', 'Backend connected', api.base());
+    await state.refreshFromBackend();
+    if (st.connected) await state.pollCameras();   // live sessions for camera IP / active state
+    updateConn();
+    if (force || was !== st.connected || (wasState === 'reconnecting' && st.state === 'connected')) {
+      if (force || was !== st.connected) {
+        state.emit('backend');
+        const cur = router.current();
+        if (cur && cur.page.onBackend) cur.page.onBackend();
+      } else {
+        state.emit('camstatus');                  // back from reconnecting: refresh status badges in place, keep the streams
+      }
+    }
+    if (was && !st.connected) ui.toast('error', 'Backend connection lost', st.error || '');
+    if (!was && st.connected && st.checked && force !== true) ui.toast('success', 'Backend connected', api.base());
+    if (wasState === 'reconnecting' && st.state === 'connected') ui.toast('info', 'Backend connection restored', 'Live data continues; nothing was reloaded.');
     updateBadges();
-    return api.status;
+    return st;
   }
   function updateConn() {
     const pill = document.getElementById('conn-pill'), txt = document.getElementById('conn-text');
     const dot = pill.querySelector('.dot'), sdot = document.getElementById('sys-dot'), sdesc = document.getElementById('sys-desc');
-    let cls, label, desc;
-    if (api.status.connected) { cls = 'dot-success'; label = 'Backend connected'; desc = 'Backend online'; }
-    else if (!api.status.checked) { cls = 'dot-muted'; label = 'Checking…'; desc = 'Checking backend…'; }
-    else { cls = 'dot-warning'; label = 'Backend not connected'; desc = 'Backend not connected'; }
+    const st = api.status;
+    let cls, label, desc, color;
+    if (st.state === 'connected') { cls = 'dot-success'; label = 'Backend connected'; desc = 'Backend online'; color = 'var(--success)'; }
+    else if (st.state === 'reconnecting') { cls = 'dot-warning pulse'; label = 'Backend reconnecting… (' + st.failures + ')'; desc = 'Backend not answering — reconnecting'; color = 'var(--warning)'; }
+    else if (!st.checked) { cls = 'dot-muted'; label = 'Checking…'; desc = 'Checking backend…'; color = 'var(--warning)'; }
+    else { cls = 'dot-warning'; label = 'Backend not connected'; desc = 'Backend not connected'; color = 'var(--warning)'; }
     dot.className = 'dot ' + cls; sdot.className = 'dot ' + cls;
     txt.textContent = label; sdesc.textContent = desc;
-    sdesc.style.color = api.status.connected ? 'var(--success)' : 'var(--warning)';
-    pill.title = api.status.connected ? 'Connected to ' + api.base() : (api.status.error || 'Backend not connected');
+    sdesc.style.color = color;
+    pill.title = st.state === 'connected' ? 'Connected to ' + api.base()
+      : st.state === 'reconnecting' ? 'Last check failed: ' + (st.error || '') + ' — next attempt in ' + Math.round(api.nextCheckMs() / 1000) + ' s'
+      : (st.error || 'Backend not connected');
   }
   let eventTimer = null, cameraTimer = null;
+  function scheduleHealth(ms) {
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(function () {
+      if (document.hidden) { scheduleHealth(); return; }   // hidden tab: re-arm; visibilitychange checks at once
+      checkBackend(false);
+    }, ms || api.nextCheckMs());
+  }
   function startHealthPolling() {
-    clearInterval(healthTimer);
-    healthTimer = setInterval(function () { if (!document.hidden) checkBackend(false); }, AV.config.healthPollMs);
+    scheduleHealth();
+    // A data poll that failed with a transport error brings the next health check forward (2 s).
+    api.onChange(function (st, prev, why) { if (why === 'suspect') scheduleHealth(2000); });
     // New alerts / detections / snapshots from the backend (badge, Recent Alerts, Snapshots page)
     clearInterval(eventTimer);
-    eventTimer = setInterval(function () { if (!document.hidden && api.status.connected) state.pollEvents().then(updateBadges); }, AV.config.eventPollMs || 5000);
+    eventTimer = setInterval(function () { if (!document.hidden && api.status.state === 'connected') state.pollEvents().then(updateBadges); }, AV.config.eventPollMs || 5000);
     // Camera list + running sessions (IP, status, active camera), so connection changes show within seconds.
     clearInterval(cameraTimer);
-    cameraTimer = setInterval(function () { if (!document.hidden && api.status.connected) state.pollCameras(); }, AV.config.cameraPollMs || 4000);
+    cameraTimer = setInterval(function () { if (!document.hidden && api.status.state === 'connected') state.pollCameras(); }, AV.config.cameraPollMs || 4000);
   }
 
   // ---------- badges ----------
@@ -199,8 +231,8 @@
   function openSystemStatus() {
     const cams = state.cameras();
     ui.modal({ title: 'System status', icon: 'activity', size: 'sm',
-      body: '<dl class="kv"><dt>Backend</dt><dd>' + (api.status.connected ? '<span class="badge badge-success">Connected</span>' : '<span class="badge badge-warning">Not connected</span>') + '</dd><dt>API base</dt><dd class="mono">' + esc(api.base()) + '</dd>' +
-        '<dt>Last check</dt><dd>' + esc(api.status.checkedAt ? ui.fmtTime(api.status.checkedAt) : '—') + '</dd>' + (api.status.error ? '<dt>Error</dt><dd>' + esc(api.status.error) + '</dd>' : '') +
+      body: '<dl class="kv"><dt>Backend</dt><dd>' + (api.status.state === 'connected' ? '<span class="badge badge-success">Connected</span>' : api.status.state === 'reconnecting' ? '<span class="badge badge-warning">Reconnecting (' + api.status.failures + ' failed check' + (api.status.failures === 1 ? '' : 's') + ')</span>' : '<span class="badge badge-warning">Not connected</span>') + '</dd><dt>API base</dt><dd class="mono">' + esc(api.base()) + '</dd>' +
+        '<dt>Last check</dt><dd>' + esc(api.status.checkedAt ? ui.fmtTime(api.status.checkedAt) : '—') + '</dd>' + (api.status.lastOkAt ? '<dt>Last OK</dt><dd>' + esc(ui.fmtTime(new Date(api.status.lastOkAt).toISOString())) + '</dd>' : '') + (api.status.error ? '<dt>Error</dt><dd>' + esc(api.status.error) + '</dd>' : '') +
         '<dt>Cameras</dt><dd>' + cams.length + ' configured · ' + cams.filter(function (c) { return ui.camStatus(c) === 'online'; }).length + ' online' + '</dd>' +
         '<dt>Open alerts</dt><dd>' + state.unackCount() + '</dd><dt>Data source</dt><dd>' + (api.status.connected ? 'Backend' : 'Backend not connected') + '</dd>' +
         '<dt>Local storage</dt><dd>' + (AV.storage.isAvailable() ? 'Available' : 'Blocked — in-memory only') + '</dd></dl>',

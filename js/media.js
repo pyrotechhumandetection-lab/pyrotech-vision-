@@ -10,6 +10,13 @@
   const ui = window.AV.ui, icon = window.AV.icon, api = window.AV.api, state = window.AV.state;
   const active = new Set();       // elements currently holding a stream
   let observer = null;
+  // Stream recovery. A tile that lost its stream used to show "Stream unavailable" until the page was
+  // re-rendered. Now it retries by itself: 3, 5, 10, 20, 30 s between attempts (a camera the backend
+  // reports as reconnecting is retried when the backend says its next attempt is due), and a watchdog
+  // reloads a stream whose backend session has disappeared (backend restarted, or the connection
+  // dropped without the browser noticing), using the session list the app already polls every 4 s.
+  const RETRY = [3000, 5000, 10000, 20000, 30000];
+  let watchdog = null;
 
   /** Rectangle (relative to media element box) actually covered by image pixels. */
   function contentRect(media) {
@@ -89,6 +96,9 @@
 
   async function loadStream(slot) {
     const id = slot.dataset.streamCam;
+    clearTimeout(slot._retryTimer); slot._retryTimer = null;
+    if (slot._loading) return;
+    slot._loading = true;
     try {
       const s = await api.cameras.stream(id);
       if (!slot.isConnected) return;
@@ -105,7 +115,7 @@
         throw new Error('Stream transport "' + (s.transport || 'unknown') + '" is not supported by this frontend yet.');
       }
       el.className = 'media-el'; el.style.objectFit = fit;
-      el.addEventListener('error', function () { showErr(slot, 'Stream stopped or could not be decoded by the browser.'); });
+      el.addEventListener('error', function () { streamLost(slot, 'Stream stopped or could not be decoded by the browser.'); });
       el.src = api.resolveUrl(s.url);
       slot.innerHTML = '';
       slot.appendChild(el);
@@ -115,14 +125,64 @@
         if (cam && cam.zones.length) { slot.insertAdjacentHTML('beforeend', zonesSvg(cam.zones)); fitOverlay(el, slot.querySelector('.zone-overlay')); }
       }
       if (s.audio) slot.dataset.audio = '1';
+      slot._streamAt = Date.now(); slot._missing = 0;
       active.add(slot);
+      startWatchdog();
+      // the attempt counter resets once the stream has been up for a while (not on the handshake alone)
+      clearTimeout(slot._okTimer);
+      slot._okTimer = setTimeout(function () { if (slot.isConnected && active.has(slot)) slot._attempt = 0; }, 15000);
     } catch (e) {
-      showErr(slot, e.message);
+      streamLost(slot, e.message, e);
+    } finally {
+      slot._loading = false;
     }
   }
-  function showErr(slot, msg) {
+  /** The stream of a tile failed or ended: show why, and retry with back-off while the tile is on the page. */
+  function streamLost(slot, msg, err) {
     if (!slot.isConnected) return;
-    slot.innerHTML = '<div class="media-ph err">' + icon('alertCircle', 24) + '<b>Stream unavailable</b><span>' + ui.esc(msg) + '</span></div>';
+    active.delete(slot);
+    slot.querySelectorAll('img').forEach(function (i) { i.removeAttribute('src'); });
+    if (!api.status.connected || api.status.state === 'disconnected') { showErr(slot, msg); return; }   // the page re-renders when the backend is back
+    slot._attempt = (slot._attempt || 0) + 1;
+    let wait = RETRY[Math.min(RETRY.length - 1, slot._attempt - 1)];
+    const data = err && err.data;
+    if (err && err.code === 'CAMERA_RECONNECTING' && data && data.connection && typeof data.connection.nextRetryInSec === 'number') {
+      wait = Math.max(3000, Math.min(35000, (data.connection.nextRetryInSec + 1) * 1000));   // retry when the backend's own attempt is due
+    }
+    showErr(slot, msg, 'Retrying in ' + Math.round(wait / 1000) + ' s (attempt ' + slot._attempt + ')');
+    clearTimeout(slot._retryTimer);
+    slot._retryTimer = setTimeout(function () {
+      if (!slot.isConnected) return;
+      if (!api.status.connected) { showErr(slot, msg); return; }
+      slot.innerHTML = '<div class="media-ph"><span class="spinner lg"></span><span>Reconnecting stream…</span></div>';
+      loadStream(slot);
+    }, wait);
+  }
+  function showErr(slot, msg, sub) {
+    if (!slot.isConnected) return;
+    slot.innerHTML = '<div class="media-ph err">' + icon('alertCircle', 24) + '<b>Stream unavailable</b><span>' + ui.esc(msg) + '</span>' + (sub ? '<span class="dim">' + ui.esc(sub) + '</span>' : '') + '</div>';
+  }
+  /** Reload the stream of a tile whose backend session is gone (the MJPEG connection ends with the session). */
+  function startWatchdog() {
+    if (watchdog) return;
+    watchdog = setInterval(function () {
+      if (!active.size) { clearInterval(watchdog); watchdog = null; return; }
+      if (document.hidden || api.status.state !== 'connected') return;
+      const m = state.remote.metrics;
+      if (!m || !Array.isArray(m.sessions)) return;          // no fresh session list: nothing to judge by
+      active.forEach(function (slot) {
+        if (!slot.isConnected) { active.delete(slot); return; }
+        if (Date.now() - (slot._streamAt || 0) < 15000) return;   // the session may not be listed yet
+        const id = slot.dataset.streamCam;
+        const has = m.sessions.some(function (x) { return x.cameraId === id; });
+        slot._missing = has ? 0 : (slot._missing || 0) + 1;
+        if (slot._missing >= 2) {                           // two polls (~8 s) without a session for this camera
+          console.info('[PYROTECH] stream of ' + id + ' has no backend session any more - reloading it');
+          slot._missing = 0;
+          streamLost(slot, 'The backend session of this camera ended.');
+        }
+      });
+    }, 4000);
   }
 
   /** Align zone overlays with the media images inside root. */
@@ -139,7 +199,12 @@
       if (root && !root.contains(slot) && slot.isConnected) return;
       slot.querySelectorAll('img').forEach(function (i) { i.removeAttribute('src'); });
       slot.querySelectorAll('video').forEach(function (v) { v.pause(); v.removeAttribute('src'); v.load(); });
+      clearTimeout(slot._retryTimer); clearTimeout(slot._okTimer);
       active.delete(slot);
+    });
+    // pending retries of tiles that never got a stream
+    (root || document).querySelectorAll('[data-stream-cam]').forEach(function (slot) {
+      if (slot._retryTimer) { clearTimeout(slot._retryTimer); slot._retryTimer = null; }
     });
     if (observer && !root) { observer.disconnect(); observer = null; }
   }

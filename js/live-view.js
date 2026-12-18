@@ -47,6 +47,9 @@
     const grid = root.querySelector('#lv-grid');
     media.release(grid);
     const cams = state.cameras();
+    // the page can render before the camera list has arrived from the backend: fill the tiles with the
+    // cameras once they are known (unless the operator has chosen a selection)
+    if (!slots.some(Boolean) && !(state.prefs().liveSelection || []).some(Boolean)) slots = cams.filter(function (c) { return c.enabled !== false; }).map(function (c) { return c.id; });
     while (slots.length < layout) slots.push('');
     const note = root.querySelector('#lv-note');
     note.innerHTML = !api.status.connected ? '<div class="notice notice-info mb-12">' + icon('info', 16) + '<div>No backend connected — no live video is available. Live video requires the camera backend to decode RTSP and serve a browser-compatible stream.</div></div>' : '';
