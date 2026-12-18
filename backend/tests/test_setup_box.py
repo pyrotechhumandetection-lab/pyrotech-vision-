@@ -182,6 +182,7 @@ class SetupBoxTests(unittest.TestCase):
         self.assertIn("http://192.168.0.200:5173", out)                  # LAN0's own address, as before
         self.assertIn("http://192.168.192.216:5173", out)
         self.assertNotIn("172.17.0.1", out)                               # Docker's bridge is not offered
+        self.assertNotIn("is on two ports", out)
 
     def test_profile_of_the_first_version_is_reported_not_changed(self):
         with open(self.stub / "connections", "a") as f:
@@ -192,6 +193,18 @@ class SetupBoxTests(unittest.TestCase):
         self.assertIn("'pyrotech-direct' from the first version of this script is still installed", out)
         self.assertIn(f"sudo sh -c 'nmcli connection delete uuid {OLD_UUID}; reboot'", out)
         self.assertIsNotNone(self.unit(BACKEND))                          # the services are set up all the same
+
+    def test_same_address_on_two_ports_is_reported_not_changed(self):
+        # 18 Dec 2026 on the AI box: cameras on LAN1, but the camera address also on LAN0 -> route via LAN0
+        (self.stub / "addrs").write_text(
+            "2: enP2p33s0    inet 192.168.0.200/24 brd 192.168.0.255 scope global noprefixroute enP2p33s0\n"
+            "2: enP2p33s0    inet 192.168.192.216/24 brd 192.168.192.255 scope global noprefixroute enP2p33s0\n"
+            "3: enP3p49s0    inet 192.168.192.216/24 brd 192.168.192.255 scope global noprefixroute enP3p49s0\n")
+        code, out = self.run_script()
+        self.assertEqual(code, 0, out)
+        self.assertNetworkUntouched()
+        self.assertIn("192.168.192.216 is on two ports, enP2p33s0 and enP3p49s0", out)
+        self.assertEqual(out.count("is on two ports"), 1)
 
     def test_firewall_is_only_reported(self):
         (self.stub / "ufw_active").write_text("")

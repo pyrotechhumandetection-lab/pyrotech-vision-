@@ -10,8 +10,9 @@
 #                                 on 192.168.0.200 (LAN0): http://192.168.0.200:5173
 #  Both start at every boot, after the network is up (as before), and restart after any crash.
 #
-#  It never changes the network, the cameras, the firewall or any other setting of the box. The box
-#  keeps its own addresses (LAN0: 192.168.0.200 and the camera-switch address).
+#  It never changes the network, the cameras, the firewall or any other setting of the box: the box
+#  keeps its own network settings. It only reads them, to warn when one address sits on two ports
+#  (then traffic for that network leaves through one port only, and devices on the other are cut off).
 #
 #  Run it as the user who owns this folder (it asks for the sudo password). Safe to run again.
 #  It needs backend/.venv and Node.js: ./aivision.sh setup installs both (once, with internet).
@@ -39,8 +40,8 @@ UNIT_DIR="${AIV_UNIT_DIR:-/etc/systemd/system}"     # AIV_UNIT_DIR: tests only (
 MARKER="# Managed by PYROTECH VISION scripts/debian/install-services.sh"
 BIND="0.0.0.0"
 # The first version of this script (18 Dec 2026, commit 341a6c0) also wrote the NetworkManager profile
-# "pyrotech-direct" with this UUID. On the AI box it took over LAN0 at the next boot and dropped the camera
-# address, so the cameras stopped. This version only LOOKS for it (read-only) and says how to remove it.
+# "pyrotech-direct" with this UUID; at boot it replaced LAN0's own profile. This version only LOOKS for it
+# (read-only) and says how to remove it.
 OLD_PROFILE_UUID="638040cb-8aad-48d4-a215-1e08aa65948b"
 # ufw lives in /usr/sbin, which is not in a normal user's PATH on Debian (only read here, never changed)
 UFW="$(command -v ufw 2>/dev/null || { [[ -x /usr/sbin/ufw ]] && echo /usr/sbin/ufw; } || true)"
@@ -121,8 +122,8 @@ old_profile_present() {   # read-only: is the network profile of the first versi
 }
 old_profile_help() {
   note "The network profile 'pyrotech-direct' from the first version of this script is still installed.
-         At boot it takes over LAN0 and drops the camera address, so the cameras stop. This script does not
-         touch the network - remove the profile yourself and restart (LAN0's own profile comes back, as before):
+         At boot it replaces LAN0's own profile, which can cut the cameras off. This script does not touch
+         the network - remove the profile yourself and restart (LAN0's own profile comes back, as before):
              sudo sh -c 'nmcli connection delete uuid $OLD_PROFILE_UUID; reboot'"
 }
 
@@ -343,14 +344,24 @@ if [[ -n "$UFW" ]]; then
 fi
 
 say "Done - the network was not changed. Open the web UI at an address of this box:"
-listed=0
+listed=0; declare -A ADDR_DEV=(); DUPES=()
 while read -r _ dev fam cidr _; do
   [[ "$fam" == "inet" && "$dev" != "lo" && "$cidr" != 169.254.* ]] || continue
+  a="${cidr%/*}"
+  if [[ -n "${ADDR_DEV[$a]:-}" && "${ADDR_DEV[$a]}" != "$dev" ]]; then DUPES+=("$a ${ADDR_DEV[$a]} $dev"); fi
+  ADDR_DEV[$a]="$dev"
   case "$dev" in docker*|br-*|veth*) continue ;; esac
-  printf '    http://%-18s (%s)\n' "${cidr%/*}:$UI_PORT" "$dev"
+  printf '    http://%-18s (%s)\n' "$a:$UI_PORT" "$dev"
   listed=1
 done < <(ip -4 -o addr show 2>/dev/null || true)
 (( listed )) || echo "    http://<box address>:$UI_PORT"
 echo "  Status: ./aivision.sh status     Logs: journalctl -u $BACKEND_UNIT -f"
+# read-only: the same address on two ports - the box then reaches that network through one port only
+for dup in "${DUPES[@]}"; do
+  read -r a d1 d2 <<<"$dup"
+  note "$a is on two ports, $d1 and $d2. The box sends traffic for that network out of one of them only,
+         so devices on the other one (for example the cameras) cannot be reached. Keep the address only on
+         the port those devices are plugged into (docs/DIRECT_LAPTOP_LINK.md, section 6). Not changed here."
+done
 if (( OLD_PROFILE )); then old_profile_help; fi
 (( ui && api && enabled && ! OLD_PROFILE )) || exit 1
