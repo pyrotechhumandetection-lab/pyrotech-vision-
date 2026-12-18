@@ -93,10 +93,13 @@ python3 zone_map.py --judge judge.json --frame <clean frame.jpg> --out zone.jpg 
 
 ### Snapshots of the module in one zip: `pack_snapshots.py` (2026-11-19)
 
-`python3 backend/tools/twhelmet_train/pack_snapshots.py [date | --since date | --new] [--label unverified]` on the box packs every
-crossing snapshot of the two-wheeler helmet module (annotated picture + clean original frame, sorted into compliant / missing /
-unverified / vehicle_only folders) with `events.csv` / `events.json` - per snapshot the verdict, reason, `decidedAfterSec`,
-per-rider votes / confidences / head size, crossing box and line. `pack_dataset.sh` is the other zip: the background capture frames
+`python3 backend/tools/twhelmet_train/pack_snapshots.py [day ... | --since day [--until day] | --new] [--label unverified]` on the box
+packs every crossing snapshot of the two-wheeler helmet module (annotated picture + clean original frame, sorted into compliant /
+missing / unverified / vehicle_only folders) with `events.csv` / `events.json` - per snapshot the verdict, reason, `decidedAfterSec`,
+per-rider votes / confidences / head size, crossing box and line. Several days: `pack_snapshots.py 2026-12-17 2026-12-18` (or
+`17-12-2026 18-12-2026`). Besides the backend's index (newest 5000 records of all modules) it reads the day folders, so pictures
+that dropped out of the index are packed too (`source=folder` in events.csv). JPEGs are stored unchanged; the zip goes next to the
+snapshot folder (`/userdata/pyrotech-vision/twhelmet_snapshots_<days>_packed_<time>.zip` on the box) or to `$OUT_DIR`. `pack_dataset.sh` is the other zip: the background capture frames
 for labelling; this one is the events the operator saw.
 
 ### Recording test (2026-11-02): `run_recording.py`
